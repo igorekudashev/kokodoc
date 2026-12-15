@@ -16,7 +16,12 @@
 //! hold Ctrl+Shift             keys held during the following mouse actions; `hold none`
 //! type привет
 //! steps 5                     let some frames pass
-//! time                        print how long the last `open` or `settle` took
+//! page 5000                   go to a page and wait until it is drawn
+//! browse 1 100 1              go through pages: from, to, step
+//! memory                      print the memory used by the program
+//! hits                        print the number of search results
+//! echo text                   print a text
+//! time                        print how long the last `open`, `page` or `settle` took
 //! ```
 
 use std::path::PathBuf;
@@ -52,6 +57,7 @@ fn main() {
         .with_pixels_per_point(scale)
         .with_theme(theme)
         .with_max_steps(64)
+        .with_step_dt(1.0 / 60.0)
         .allow_missing_glyphs()
         .wgpu()
         .build_eframe(|cc| App::new(&cc.egui_ctx, Vec::new(), Settings::in_memory()));
@@ -67,6 +73,40 @@ fn main() {
             }
             ["settle"] => last = settle(&mut harness),
             ["time"] => println!("{:.0} ms", last.as_secs_f64() * 1e3),
+            ["page", n] => {
+                harness.state_mut().go_to_page(n.parse().unwrap());
+                last = settle(&mut harness);
+            }
+            ["hits"] => println!("{} results", harness.state().hit_count()),
+            ["memory"] => {
+                let query = format!("(Get-Process -Id {}).PrivateMemorySize64 / 1MB", std::process::id());
+                let out =
+                    std::process::Command::new("powershell").args(["-NoProfile", "-Command", &query]).output().unwrap();
+                println!(
+                    "memory {:.0} MB",
+                    String::from_utf8_lossy(&out.stdout).trim().replace(',', ".").parse::<f64>().unwrap()
+                );
+            }
+            ["browse", from, to, step] => {
+                // Looks at every page for a moment, like somebody who leafs through the document.
+                let start = Instant::now();
+                let (from, to, step): (usize, usize, usize) =
+                    (from.parse().unwrap(), to.parse().unwrap(), step.parse().unwrap());
+                let mut slowest = Duration::ZERO;
+                for page in (from..=to).step_by(step) {
+                    harness.state_mut().go_to_page(page);
+                    slowest = slowest.max(settle(&mut harness));
+                    // The harness hands textures to the graphics card only when it renders.
+                    harness.render().expect("cannot render");
+                }
+                let count = (to - from) / step + 1;
+                println!(
+                    "{count} pages, {:.0} ms each, slowest {:.0} ms",
+                    start.elapsed().as_secs_f64() * 1e3 / count as f64,
+                    slowest.as_secs_f64() * 1e3
+                );
+            }
+            ["echo", ..] => println!("{}", line["echo".len()..].trim_start()),
             ["steps", n] => harness.run_steps(n.parse().unwrap()),
             ["shot", file] => {
                 let image = harness.render().expect("cannot render");
@@ -113,10 +153,22 @@ fn main() {
                 } else {
                     harness.key_press_modifiers(modifiers, key);
                 }
-                harness.run_steps(2);
-                if let Some(text) = copied(&harness) {
-                    println!("clipboard: {text:?}");
+                for _ in 0..1500 {
+                    harness.run_steps(1);
+                    if let Some(text) = copied(&harness) {
+                        println!(
+                            "clipboard: {} characters, {:?}",
+                            text.chars().count(),
+                            text.chars().take(160).collect::<String>()
+                        );
+                        break;
+                    }
+                    if !(key == Key::C && modifiers.command) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
+                harness.run_steps(1);
             }
             ["hold", "none"] => held = Modifiers::NONE,
             ["hold", keys] => held = shortcut(&format!("{keys}+A")).0,
@@ -222,16 +274,25 @@ fn copied(harness: &Harness<App>) -> Option<String> {
 fn settle(harness: &mut Harness<App>) -> Duration {
     let start = Instant::now();
     let mut quiet = 0;
+    let trace = std::env::var_os("UI_TRACE").is_some();
     let mut finished = start;
     while start.elapsed() < Duration::from_secs(120) {
+        let frame = Instant::now();
         harness.run_steps(1);
+        if trace {
+            println!(
+                "  {:6.0} ms: frame took {:.1} ms",
+                start.elapsed().as_secs_f64() * 1e3,
+                frame.elapsed().as_secs_f64() * 1e3
+            );
+        }
         if harness.state().is_settled() {
             if quiet == 0 {
                 finished = Instant::now();
             }
             quiet += 1;
             // Zoom changes are drawn after a pause, so a single quiet frame proves nothing.
-            if quiet > 14 {
+            if quiet > 10 {
                 return finished - start;
             }
         } else {

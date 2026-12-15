@@ -64,7 +64,9 @@ impl Thumbnails {
             let top = (current / columns) as f64 * f64::from(ROW);
             let (view, size) = (self.y.offset, f64::from(area.height()));
             if top < view || top + f64::from(ROW) > view + size {
-                self.y.glide((top - size / 2.0 + f64::from(ROW) / 2.0).max(0.0));
+                // Gliding past thousands of pages would draw them all on the way.
+                let target = (top - size / 2.0 + f64::from(ROW) / 2.0).max(0.0);
+                if (target - view).abs() < 2.0 * size { self.y.glide(target) } else { self.y.jump(target) }
             }
         }
         self.y.advance(ui, height, area.height());
@@ -190,8 +192,8 @@ impl Contents {
         }
         let mut target = None;
         let mut toggled = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::both().auto_shrink(false).show_rows(ui, 24.0, self.rows.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for row in range {
                 let index = self.rows[row];
                 let item = &items[index];
@@ -247,17 +249,15 @@ pub fn search_results(
     let count = search.hit_count();
     let (done, total) = search.progress();
     ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.add_space(8.0);
-        let text = match (count, search.is_finished()) {
-            (0, true) => "Ничего не найдено".to_owned(),
-            (MAX_HITS.., _) => format!("Найдено больше {MAX_HITS}, показано начало"),
-            (_, true) => format!("Найдено: {count}"),
-            (_, false) => format!("Найдено: {count}, поиск… {} %", done * 100 / total.max(1)),
-        };
-        ui.label(RichText::new(text).color(theme::weak(ui)));
+    let text = match (count, search.is_finished()) {
+        (0, true) => "Ничего не найдено".to_owned(),
+        (MAX_HITS.., _) => format!("Показаны первые {MAX_HITS} совпадений"),
+        (_, true) => format!("Найдено: {count}"),
+        (_, false) => format!("Найдено: {count}, поиск… {} %", done * 100 / total.max(1)),
+    };
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| {
+        ui.add(Label::new(RichText::new(text).color(theme::weak(ui))).wrap());
     });
-    ui.add_space(2.0);
     let mut clicked = None;
     const HEIGHT: f32 = 46.0;
     let mut area = ScrollArea::vertical().auto_shrink(false);

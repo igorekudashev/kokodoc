@@ -15,6 +15,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("koko-pdf")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/koko-pdf.png")).unwrap_or_default())
             .with_inner_size([width, height])
             .with_min_inner_size([560.0, 400.0])
             .with_maximized(settings.maximized),

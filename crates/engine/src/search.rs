@@ -151,6 +151,13 @@ pub struct Hit {
     pub after: String,
 }
 
+/// Identifies a result: page index and number of the match on this page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub page: usize,
+    pub number: usize,
+}
+
 /// Text of visited pages.
 #[derive(Default)]
 pub struct TextIndex {
@@ -188,6 +195,7 @@ pub struct Search {
     last_wake: Mutex<Instant>,
 }
 
+/// Pages per task: about ten milliseconds of work.
 const CHUNK: usize = 8;
 
 impl Search {
@@ -209,22 +217,31 @@ impl Search {
         self.stopped.store(true, Ordering::Relaxed);
     }
 
-    /// Page index and hit for a position in the list of all results.
-    pub fn hit(&self, mut position: usize) -> Option<(usize, Hit)> {
-        for (page, hits) in self.hits.lock().unwrap().iter() {
+    /// The result at a position in the list of all results.
+    pub fn place(&self, mut position: usize) -> Option<Place> {
+        for (&page, hits) in self.hits.lock().unwrap().iter() {
             if position < hits.len() {
-                return Some((*page, hits[position].clone()));
+                return Some(Place { page, number: position });
             }
             position -= hits.len();
         }
         None
     }
 
-    /// Position of the first result on a page or after it.
-    pub fn first_from(&self, page: usize) -> Option<usize> {
+    /// Position of a result in the list. It grows while earlier pages are still being searched.
+    pub fn position(&self, place: Place) -> usize {
         let hits = self.hits.lock().unwrap();
-        let position = hits.range(..page).map(|(_, h)| h.len()).sum();
-        hits.range(page..).next().map(|_| position)
+        hits.range(..place.page).map(|(_, h)| h.len()).sum::<usize>() + place.number
+    }
+
+    /// The first result on a page or after it.
+    pub fn first_from(&self, page: usize) -> Option<Place> {
+        self.hits.lock().unwrap().range(page..).next().map(|(&page, _)| Place { page, number: 0 })
+    }
+
+    /// Key of the page a result is on.
+    pub fn key(&self, place: Place) -> Option<PageKey> {
+        self.hits.lock().unwrap().get(&place.page)?.get(place.number).map(|h| h.key)
     }
 
     /// Results for a part of the list, for showing them on screen.
@@ -281,39 +298,39 @@ impl Search {
         }
     }
 
-    /// Body of one worker: takes chunks of pages until none are left.
-    fn work(&self, shared: &Shared) {
-        while !self.stopped.load(Ordering::Relaxed) {
-            let from = self.next.fetch_add(CHUNK, Ordering::Relaxed);
-            let total = self.pages.len();
-            if from >= total {
-                break;
-            }
-            let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
-            let mut unread = Vec::new();
-            for &page in &chunk {
-                let entry = &self.pages.entries[page];
-                let known = shared.text_index.lock().unwrap().get(entry.key);
-                match (known, entry.source) {
-                    (Some(text), _) => self.examine(page, &text),
-                    (None, Some(source)) => unread.push((page, source)),
-                    // Pages with unsaved changes are searched on the document thread.
-                    (None, None) => {}
-                }
-            }
-            if !unread.is_empty() {
-                let _ = shared.readers.with(|doc| {
-                    for &(page, source) in &unread {
-                        if self.stopped.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        self.read(shared, page, doc, source as usize);
-                    }
-                    Ok(())
-                });
-            }
-            self.finish_pages(shared, chunk.len());
+    /// Searches the next chunk of pages and queues itself again, so that drawing can come in between.
+    fn work(self: Arc<Self>, shared: Arc<Shared>) {
+        let total = self.pages.len();
+        let from = self.next.fetch_add(CHUNK, Ordering::Relaxed);
+        if from >= total || self.stopped.load(Ordering::Relaxed) {
+            return;
         }
+        let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
+        let mut unread = Vec::new();
+        for &page in &chunk {
+            let entry = &self.pages.entries[page];
+            let known = shared.text_index.lock().unwrap().get(entry.key);
+            match (known, entry.source) {
+                (Some(text), _) => self.examine(page, &text),
+                (None, Some(source)) => unread.push((page, source)),
+                // Pages with unsaved changes are searched on the document thread.
+                (None, None) => {}
+            }
+        }
+        if !unread.is_empty() {
+            let _ = shared.readers.with(|doc| {
+                for &(page, source) in &unread {
+                    if self.stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    self.read(&shared, page, doc, source as usize);
+                }
+                Ok(())
+            });
+        }
+        self.finish_pages(&shared, chunk.len());
+        let renderer = shared.renderer().clone();
+        renderer.spawn_background(move || self.work(shared));
     }
 }
 
@@ -352,7 +369,7 @@ impl Session {
         }
         for _ in 0..shared.renderer().background_threads().min(shared.readers.limit()) {
             let (search, shared) = (search.clone(), shared.clone());
-            self.shared().renderer().spawn_background(move || search.work(&shared));
+            self.shared().renderer().spawn_background(move || search.work(shared));
         }
         search
     }

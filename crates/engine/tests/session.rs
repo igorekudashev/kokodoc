@@ -1,0 +1,120 @@
+//! The document service as the user interface sees it.
+
+mod common;
+
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use common::{book, temp};
+use koko_engine::render::{Renderer, TileId};
+use koko_engine::search::{Place, Query};
+use koko_engine::session::{Phase, Session};
+
+fn open(path: &std::path::Path) -> (Renderer, Session) {
+    let renderer = Renderer::new(|| {});
+    let session = Session::open(path, &renderer, Arc::new(|| {}));
+    (renderer, session)
+}
+
+fn wait(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(20), "waiting too long for {what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn pages_are_measured_and_drawn() {
+    let path = temp("session-open.pdf");
+    book(&path, 200, None);
+    let (renderer, session) = open(&path);
+    wait("measuring", || {
+        let pages = session.status().pages;
+        pages.len() == 200 && pages.entries.iter().all(|p| p.measured)
+    });
+    let status = session.status();
+    assert_eq!(status.phase, Phase::Ready);
+    // Every tenth page of the sample is in landscape format.
+    assert!(status.pages.entries[9].width > status.pages.entries[9].height);
+    assert!(status.pages.entries[8].width < status.pages.entries[8].height);
+
+    let tiles: Vec<TileId> =
+        (0..20).map(|i| TileId::new(status.pages.entries[i * 10].key, 0.5, 0, 0, 100, 100)).collect();
+    renderer.set_wanted(session.shared(), tiles.clone());
+    let mut drawn = Vec::new();
+    wait("drawing", || {
+        drawn.extend(renderer.take_results());
+        drawn.len() == 20
+    });
+    assert!(tiles.iter().all(|t| drawn.iter().any(|d| d.id == *t)));
+    assert!(drawn.iter().all(|d| d.rgba.chunks(4).any(|p| p[0] < 100)), "every page shows something dark");
+}
+
+#[test]
+fn search_finds_every_page() {
+    let path = temp("session-search.pdf");
+    book(&path, 300, None);
+    let (_renderer, session) = open(&path);
+    wait("opening", || session.status().phase == Phase::Ready);
+
+    let search = session.search(Query::new("page").unwrap(), 150);
+    wait("searching", || search.is_finished());
+    assert_eq!(search.hit_count(), 300);
+    assert_eq!(search.first_from(7), Some(Place { page: 7, number: 0 }));
+    assert_eq!(search.position(Place { page: 7, number: 0 }), 7);
+    assert_eq!(search.place(299), Some(Place { page: 299, number: 0 }));
+
+    // The second search uses the remembered text.
+    let search = session.search(Query::new("Page 123").unwrap(), 0);
+    wait("searching again", || search.is_finished());
+    assert_eq!(search.hit_count(), 1);
+    let (page, hit) = search.slice(0..1).remove(0);
+    assert_eq!((page, hit.found.as_str()), (122, "Page 123"));
+
+    // Shapes of the result on the page.
+    let key = search.key(Place { page, number: 0 }).unwrap();
+    wait("page details", || session.page_details(key).is_some());
+    let quads = search.query.locate(&session.page_details(key).unwrap().text);
+    assert_eq!((quads.len(), quads[0].len()), (1, 1));
+}
+
+#[test]
+fn text_of_many_pages_comes_in_order() {
+    let path = temp("session-text.pdf");
+    book(&path, 60, None);
+    let (_renderer, session) = open(&path);
+    wait("opening", || session.status().phase == Phase::Ready);
+    let (send, receive) = mpsc::channel();
+    session.collect_text((1, 5), (58, 4), move |text| send.send(text).unwrap());
+    let text = receive.recv_timeout(Duration::from_secs(20)).unwrap();
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    assert_eq!((lines[0], lines[1]), ("2", "Second line"));
+    assert_eq!(lines[2], "Page 3");
+    assert_eq!(lines.last(), Some(&"Page"));
+    assert_eq!(lines.len(), 2 + 56 * 2 + 1);
+}
+
+#[test]
+fn password_is_asked_until_it_fits() {
+    let path = temp("session-password.pdf");
+    book(&path, 3, Some("тайна"));
+    let (_renderer, session) = open(&path);
+    wait("the question", || session.status().phase == Phase::NeedsPassword { wrong: false });
+    session.enter_password("неверно");
+    wait("the second question", || session.status().phase == Phase::NeedsPassword { wrong: true });
+    session.enter_password("тайна");
+    wait("opening", || session.status().phase == Phase::Ready);
+    // The copies of the file used by other threads know the password as well.
+    let search = session.search(Query::new("page 2").unwrap(), 0);
+    wait("searching", || search.is_finished());
+    assert_eq!(search.hit_count(), 1);
+}
+
+#[test]
+fn unreadable_files_are_reported() {
+    let path = temp("session-bad.pdf");
+    std::fs::write(&path, "no pdf at all").unwrap();
+    let (_renderer, session) = open(&path);
+    wait("the failure", || matches!(session.status().phase, Phase::Failed(_)));
+}

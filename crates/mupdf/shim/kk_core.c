@@ -50,20 +50,35 @@ void kk_bytes_from_buffer(fz_context *ctx, kk_bytes *out, fz_buffer *buf)
 	out->len = len;
 }
 
+/* ---- memory of MuPDF itself: mimalloc, linked by the Rust crate of the same name ---- */
+
+extern void *mi_malloc(size_t size);
+extern void *mi_realloc(void *p, size_t size);
+extern void mi_free(void *p);
+
+static void *alloc_memory(void *user, size_t size) { (void)user; return mi_malloc(size); }
+static void *realloc_memory(void *user, void *p, size_t size) { (void)user; return mi_realloc(p, size); }
+static void free_memory(void *user, void *p) { (void)user; mi_free(p); }
+
+static const fz_alloc_context kk_alloc_context = { NULL, alloc_memory, realloc_memory, free_memory };
+
 /* ---- locks and contexts ---- */
 
 static SRWLOCK kk_locks[FZ_LOCK_MAX];
 
+/* Every context has its own glyph cache (see kk_clone_context), so that one needs no protection. */
 static void kk_lock(void *user, int lock)
 {
 	(void)user;
-	AcquireSRWLockExclusive(&kk_locks[lock]);
+	if (lock != FZ_LOCK_GLYPHCACHE)
+		AcquireSRWLockExclusive(&kk_locks[lock]);
 }
 
 static void kk_unlock(void *user, int lock)
 {
 	(void)user;
-	ReleaseSRWLockExclusive(&kk_locks[lock]);
+	if (lock != FZ_LOCK_GLYPHCACHE)
+		ReleaseSRWLockExclusive(&kk_locks[lock]);
 }
 
 static fz_locks_context kk_locks_context = { NULL, kk_lock, kk_unlock };
@@ -115,7 +130,7 @@ static fz_font *kk_load_fallback_font(fz_context *ctx, int script, int language,
 
 fz_context *kk_new_context(size_t store_max)
 {
-	fz_context *ctx = fz_new_context(NULL, &kk_locks_context, store_max);
+	fz_context *ctx = fz_new_context(&kk_alloc_context, &kk_locks_context, store_max);
 	if (!ctx)
 		return NULL;
 	fz_set_warning_callback(ctx, kk_quiet, NULL);
@@ -124,9 +139,31 @@ fz_context *kk_new_context(size_t store_max)
 	return ctx;
 }
 
+/* Private functions of draw-glyph.c. */
+extern void fz_new_glyph_cache_context(fz_context *ctx);
+extern void fz_drop_glyph_cache_context(fz_context *ctx);
+
+/*
+ * Context for another thread. It shares fonts, images and other resources, but gets a glyph cache of its
+ * own: a shared one would make all threads wait for each other at every letter.
+ * Calls must not overlap.
+ */
 fz_context *kk_clone_context(fz_context *ctx)
 {
-	return fz_clone_context(ctx);
+	fz_context *clone = fz_clone_context(ctx);
+	if (!clone)
+		return NULL;
+	fz_drop_glyph_cache_context(clone);
+	clone->glyph_cache = NULL;
+	fz_try(clone)
+		fz_new_glyph_cache_context(clone);
+	fz_catch(clone)
+	{
+		fz_ignore_error(clone);
+		fz_drop_context(clone);
+		return NULL;
+	}
+	return clone;
 }
 
 void kk_drop_context(fz_context *ctx)

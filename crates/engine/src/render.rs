@@ -12,11 +12,9 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use koko_mupdf::{Cookie, DisplayList, LIST_ANNOTS, LIST_WIDGETS, ListStats, Matrix};
 
+use crate::limits::limits;
 use crate::pages::PageKey;
 use crate::session::Shared;
-
-/// Memory for display lists of one document, including the compressed images they refer to.
-const LIST_CACHE: u64 = 384 << 20;
 
 /// A rectangle of a page at a certain scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,7 +102,7 @@ impl Lists {
             Err(_) => ListState::Failed,
         };
         self.map.insert(key, state);
-        while self.memory > LIST_CACHE && self.order.len() > 1 {
+        while self.memory > limits().lists && self.order.len() > 1 {
             let oldest = self.order[0];
             self.forget(oldest);
         }
@@ -155,6 +153,7 @@ pub struct Renderer {
 impl Renderer {
     /// `wake` is called from worker threads when there is something new to show.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        koko_mupdf::set_store_limit(limits().store);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // Leave room for the interface and the document thread.
         let threads = cores.saturating_sub(2).clamp(2, 12);
@@ -181,7 +180,7 @@ impl Renderer {
 
     /// How many background tasks run at the same time.
     pub fn background_threads(&self) -> usize {
-        (self.queue.threads / 2).max(1)
+        background_threads(self.queue.threads)
     }
 
     /// Replaces the list of wanted pictures, most important first.
@@ -216,7 +215,8 @@ impl Renderer {
         state.wanted.is_empty() && state.running.is_empty()
     }
 
-    /// Runs a task when no drawing is needed. At most half of the threads do this at a time.
+    /// Runs a task when no drawing is needed. Tasks have to be short (a few pages): while they run, the
+    /// thread is not available for drawing.
     pub fn spawn_background(&self, task: impl FnOnce() + Send + 'static) {
         self.queue.state.lock().unwrap().background.push_back(Box::new(task));
         self.queue.changed.notify_one();
@@ -268,6 +268,11 @@ impl Renderer {
     }
 }
 
+/// One thread always remains for drawing.
+fn background_threads(threads: usize) -> usize {
+    (threads - 1).max(1)
+}
+
 enum Work {
     Draw(Arc<DisplayList>, TileId, Arc<Cookie>),
     Interpret(Arc<Shared>, PageKey),
@@ -313,7 +318,7 @@ fn pick(state: &mut State, threads: usize) -> Option<Work> {
             }
         }
     }
-    if state.background_running < (threads / 2).max(1) {
+    if state.background_running < background_threads(threads) {
         let task = state.background.pop_front()?;
         state.background_running += 1;
         return Some(Work::Background(task));

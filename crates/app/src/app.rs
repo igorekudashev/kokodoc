@@ -10,7 +10,7 @@ use eframe::egui::{
 use koko_engine::pages::PageKey;
 use koko_engine::pdf::Quad;
 use koko_engine::render::Renderer;
-use koko_engine::search::{Query, Search};
+use koko_engine::search::{Place, Query, Search};
 use koko_engine::session::{Notice, Phase, Session, Status};
 
 use crate::selection;
@@ -34,8 +34,8 @@ const ZOOM_RESET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, K
 struct Finder {
     text: String,
     search: Option<Arc<Search>>,
-    /// Position of the highlighted result.
-    current: Option<usize>,
+    /// The highlighted result.
+    current: Option<Place>,
     /// Jump to the first result as soon as it is found; the page the search started from.
     jump_from: Option<usize>,
     /// The current result has to be scrolled into view once its position on the page is known.
@@ -146,6 +146,18 @@ impl App {
         });
     }
 
+    /// Shows a page of the current document, counted from 1. Used by automatic tests.
+    pub fn go_to_page(&mut self, page: usize) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.view.go_to(page - 1, 0.0);
+        }
+    }
+
+    /// Number of search results in the current document. Used by automatic tests.
+    pub fn hit_count(&self) -> usize {
+        self.tabs.get(self.active).and_then(|t| t.finder.search.as_ref()).map_or(0, |s| s.hit_count())
+    }
+
     /// Whether everything on screen is final. Used by automatic tests.
     pub fn is_settled(&self) -> bool {
         let searching = self.tabs.iter().any(|t| t.finder.search.as_ref().is_some_and(|s| !s.is_finished()));
@@ -155,6 +167,8 @@ impl App {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // Panels leave gaps of one pixel between them.
+        ui.painter().rect_filled(ctx.content_rect(), 0.0, ui.visuals().panel_fill);
         let picked = std::mem::take(&mut *self.picked.lock().unwrap());
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
         for file in picked.into_iter().chain(dropped) {
@@ -411,10 +425,10 @@ impl App {
                         Panel::Search => {
                             let finder = &mut tab.finder;
                             let scroll = std::mem::take(&mut finder.scroll_list);
-                            if let Some(position) =
-                                sidebar::search_results(ui, finder.search.as_ref(), finder.current, scroll)
+                            let current = finder.position();
+                            if let Some(clicked) = sidebar::search_results(ui, finder.search.as_ref(), current, scroll)
                             {
-                                finder.current = Some(position);
+                                finder.current = finder.search.as_ref().and_then(|s| s.place(clicked));
                                 tab.show_hit();
                             }
                         }
@@ -469,6 +483,7 @@ impl App {
                 let digits = count.to_string().len().max(2);
                 let field = ui.add(
                     TextEdit::singleline(&mut text)
+                        .id(egui::Id::unique("page-number"))
                         .desired_width(digits as f32 * 9.0 + 22.0)
                         .align(egui::Align2::CENTER_CENTER),
                 );
@@ -589,6 +604,8 @@ impl App {
                 let field = ui.add(
                     TextEdit::singleline(&mut tab.password).password(true).hint_text("Пароль").desired_width(240.0),
                 );
+                // Before asking for the focus again: that would hide that Enter was pressed.
+                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.memory(|m| m.focused().is_none()) {
                     field.request_focus();
                 }
@@ -596,7 +613,6 @@ impl App {
                     ui.colored_label(ui.visuals().error_fg_color, "Пароль не подошёл");
                 }
                 ui.add_space(4.0);
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.button("Открыть").clicked() || enter {
                     tab.session.enter_password(&tab.password);
                     tab.password.clear();
@@ -721,10 +737,15 @@ impl Tab {
         }
         let finder = &mut self.finder;
         if finder.search.is_some() {
-            let position = finder.current.map_or_else(|| "–".to_owned(), |c| (c + 1).to_string());
+            let position = finder.position().map_or_else(|| "–".to_owned(), |p| (p + 1).to_string());
             ui.label(RichText::new(format!("{position} / {count}")).color(theme::weak(ui)));
         }
-        let field = ui.add(TextEdit::singleline(&mut finder.text).hint_text("Найти (Ctrl+F)").desired_width(190.0));
+        let field = ui.add(
+            TextEdit::singleline(&mut finder.text)
+                .id(egui::Id::unique("search"))
+                .hint_text("Найти (Ctrl+F)")
+                .desired_width(190.0),
+        );
         if focus {
             field.request_focus();
             select_all_text(ui, &field, finder.text.chars().count());
@@ -761,9 +782,10 @@ impl Tab {
     fn follow_search(&mut self) {
         if let (Some(from), Some(search)) = (self.finder.jump_from, self.finder.search.clone()) {
             let wrapped = || if search.is_finished() { search.first_from(0) } else { None };
-            if let Some(position) = search.first_from(from).or_else(wrapped) {
-                self.finder.current = Some(position);
+            if let Some(place) = search.first_from(from).or_else(wrapped) {
+                self.finder.current = Some(place);
                 self.finder.jump_from = None;
+                self.finder.scroll_list = true;
                 self.show_hit();
             } else if search.is_finished() {
                 self.finder.jump_from = None;
@@ -780,11 +802,12 @@ impl Tab {
         if count == 0 {
             return;
         }
-        self.finder.current = Some(match self.finder.current {
+        let position = match self.finder.current.map(|c| search.position(c)) {
             None => 0,
-            Some(c) if forward => (c + 1) % count,
-            Some(c) => (c + count - 1) % count,
-        });
+            Some(p) if forward => (p + 1) % count,
+            Some(p) => (p + count - 1) % count,
+        };
+        self.finder.current = search.place(position);
         self.finder.scroll_list = true;
         self.show_hit();
     }
@@ -793,42 +816,46 @@ impl Tab {
     fn show_hit(&mut self) {
         self.finder.reveal = true;
         self.reveal_hit();
-        if self.finder.reveal
-            && let Some((page, _)) = self.current_hit()
-        {
-            self.view.go_to(page, 0.0);
+        if let (true, Some(place)) = (self.finder.reveal, self.finder.current) {
+            self.view.go_to(place.page, 0.0);
         }
     }
 
-    fn current_hit(&self) -> Option<(usize, koko_engine::search::Hit)> {
-        self.finder.search.as_ref()?.hit(self.finder.current?)
-    }
-
     fn reveal_hit(&mut self) {
-        let Some((page, hit)) = self.current_hit() else {
+        let finder = &self.finder;
+        let found = finder.current.and_then(|place| {
+            let search = finder.search.as_ref()?;
+            Some((place, search.key(place)?, search))
+        });
+        let Some((place, key, search)) = found else {
             self.finder.reveal = false;
             return;
         };
-        let Some(details) = self.session.page_details(hit.key) else { return };
+        let Some(details) = self.session.page_details(key) else { return };
+        let quads = search.query.locate(&details.text);
         self.finder.reveal = false;
-        let quads = self.finder.search.as_ref().map(|s| s.query.locate(&details.text)).unwrap_or_default();
-        if let Some(quad) = quads.get(hit.number).and_then(|q| q.first()) {
-            self.view.reveal(page, &quad.bounds());
+        if let Some(quad) = quads.get(place.number).and_then(|q| q.first()) {
+            self.view.reveal(place.page, &quad.bounds());
         }
     }
 }
 
 impl Finder {
+    /// Position of the current result in the list.
+    fn position(&self) -> Option<usize> {
+        Some(self.search.as_ref()?.position(self.current?))
+    }
+
     /// Coloured marks for results on a page.
     fn highlights(&self, session: &Session, page: usize, key: PageKey) -> Vec<(Quad, Color32)> {
         let Some(search) = &self.search else { return Vec::new() };
-        let Some(first) = search.first_from(page).filter(|&p| search.hit(p).is_some_and(|(at, _)| at == page)) else {
+        if search.key(Place { page, number: 0 }) != Some(key) {
             return Vec::new();
-        };
+        }
         let Some(details) = session.page_details(key) else { return Vec::new() };
         let mut marks = Vec::new();
         for (number, quads) in search.query.locate(&details.text).into_iter().enumerate() {
-            let color = if self.current == Some(first + number) {
+            let color = if self.current == Some(Place { page, number }) {
                 Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x00, 130)
             } else {
                 Color32::from_rgba_unmultiplied(0xFF, 0xD6, 0x00, 100)

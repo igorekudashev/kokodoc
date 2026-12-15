@@ -26,6 +26,11 @@ pub use font::{Font, FontFile, FontFileInfo, FontInfo, Glyph};
 pub use geometry::{Matrix, Point, Quad, Rect};
 pub use object::{Kind, Obj};
 
+/// Allocator of the whole program, including MuPDF: many threads draw at once, and Windows' own heap makes
+/// them wait for each other.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub code: i32,

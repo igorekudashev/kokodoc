@@ -230,33 +230,6 @@ impl Session {
         let _ = self.shared.commands.send(Command::Password(password.to_owned()));
     }
 
-    /// Text between two positions (page and character), read in the background. `done` gets the result.
-    pub fn collect_text(
-        &self,
-        first: (usize, usize),
-        last: (usize, usize),
-        done: impl FnOnce(String) + Send + 'static,
-    ) {
-        self.shared.read_document(move |doc, pages| {
-            let mut out = String::new();
-            for page in first.0..=last.0.min(pages.len().saturating_sub(1)) {
-                let text = doc.page_text(page, None).unwrap_or_default();
-                let start = if page == first.0 { first.1 } else { 0 };
-                let end = if page == last.0 { last.1 } else { usize::MAX };
-                for line in &text.lines {
-                    let (a, b) = (line.first.max(start), (line.first + line.count).min(end));
-                    if a < b {
-                        if !out.is_empty() {
-                            out.push_str("\r\n");
-                        }
-                        out.extend(text.chars[a..b].iter().map(|c| c.c));
-                    }
-                }
-            }
-            done(out);
-        });
-    }
-
     /// Text and links of a page; `None` while they are being loaded.
     pub fn page_details(&self, page: PageKey) -> Option<Arc<PageDetails>> {
         let mut details = self.shared.details.lock().unwrap();

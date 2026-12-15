@@ -7,11 +7,10 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 
 use eframe::egui::{self, Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
+use koko_engine::limits::limits;
 use koko_engine::pages::{PageEntry, PageKey};
 use koko_engine::render::{PageWeight, Renderer, Tile, TileId};
 
-/// Memory for textures.
-const BUDGET: usize = 512 << 20;
 /// Uploading more per frame would make scrolling stutter.
 const UPLOAD_PER_FRAME: usize = 24 << 20;
 /// Pages up to this size are drawn in one piece.
@@ -69,14 +68,15 @@ impl TileCache {
 
     /// Drops the pictures that were not used for the longest time.
     fn evict(&mut self) {
-        if self.bytes <= BUDGET {
+        let budget = limits().textures;
+        if self.bytes <= budget {
             return;
         }
         let mut old: Vec<(u64, TileId)> =
             self.tiles.iter().filter(|(_, c)| c.last_used + 2 < self.frame).map(|(id, c)| (c.last_used, *id)).collect();
         old.sort_by_key(|(used, _)| *used);
         for (_, id) in old {
-            if self.bytes <= BUDGET * 3 / 4 {
+            if self.bytes <= budget * 3 / 4 {
                 break;
             }
             self.remove(id);

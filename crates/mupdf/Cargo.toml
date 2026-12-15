@@ -12,3 +12,7 @@ name = "koko_mupdf"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+
+[dependencies]
+# Windows' own heap slows down when many threads draw at once.
+mimalloc = { version = "0.1", default-features = false }

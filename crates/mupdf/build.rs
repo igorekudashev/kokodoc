@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
+mod patches;
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let root = manifest.parent().unwrap().parent().unwrap();
@@ -13,6 +15,7 @@ fn main() {
     let makelists = mupdf.join("Makelists");
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=patches.rs");
     println!("cargo:rerun-if-changed=shim");
     println!("cargo:rerun-if-changed={}", mupdf.join(".koko-version").display());
 
@@ -60,13 +63,19 @@ fn main() {
         .define("OPJ_STATIC", None)
         .define("OPJ_HAVE_INTTYPES_H", None)
         .define("OPJ_HAVE_STDINT_H", None)
-        .define("MUTEX_pthread", "0")
+        .define("MUTEX_win32", None) // decoding in several threads
         .compile("kk_openjpeg");
     lib("BROTLI").build().include(mupdf.join("thirdparty/brotli/c/include")).compile("kk_brotli");
     lib("MUJS").build().include(mupdf.join("thirdparty/mujs")).compile("kk_mujs");
 
+    // Corrected copies of some files; headers among them have to be found before the originals.
+    let patched = PathBuf::from(env::var("OUT_DIR").unwrap()).join("patched");
+    let copies: Vec<(PathBuf, PathBuf)> =
+        patches::PATCHES.iter().map(|p| (mupdf.join(p.file), p.apply(&mupdf, &patched))).collect();
+
     // MuPDF itself: the generic layer ("fitz") and the PDF layer, without other document formats.
     let mut core = base_build();
+    core.include(patched.join("include"));
     core_settings(&mut core, &mupdf);
     for dir in ["source/fitz", "source/pdf"] {
         let mut files: Vec<PathBuf> = fs::read_dir(mupdf.join(dir))
@@ -76,17 +85,15 @@ fn main() {
             .filter(|p| !SKIPPED.contains(&p.file_name().unwrap().to_str().unwrap()))
             .collect();
         files.sort();
-        for file in &mut files {
-            if let Some(patch) = PATCHES.iter().find(|p| file.ends_with(p.file)) {
-                *file = patch.apply(&mupdf);
-            }
-        }
-        core.files(files);
+        let same = |a: &Path, b: &Path| a.components().eq(b.components());
+        core.files(files.iter().map(|f| copies.iter().find(|(from, _)| same(from, f)).map_or(f, |(_, to)| to)));
+        // Corrected copies include private headers from the original folder.
+        core.include(mupdf.join(dir));
     }
-    core.include(mupdf.join("source/pdf")); // patched copies include private headers of this folder
     core.compile("kk_mupdf");
 
     let mut shim = base_build();
+    shim.include(patched.join("include"));
     core_settings(&mut shim, &mupdf);
     shim.include(manifest.join("shim"));
     for file in ["kk_core.c", "kk_save.c", "kk_render.c", "kk_objects.c", "kk_fonts.c"] {
@@ -104,42 +111,6 @@ const SKIPPED: &[&str] = &[
     "leptonica-wrap.c", // OCR
     "output-docx.c",    // needs the "extract" library
 ];
-
-/// Small corrections of MuPDF, applied to a copy at build time. The downloaded sources stay untouched;
-/// the build fails if an update of MuPDF changes the surrounding code.
-struct Patch {
-    file: &'static str,
-    edits: &'static [(&'static str, &'static str)],
-}
-
-const PATCHES: &[Patch] = &[
-    // Cross-reference streams store offsets in four bytes, which breaks files larger than 4 GB.
-    Patch {
-        file: "pdf-write.c",
-        edits: &[
-            ("\t\tint f1, f2, f3;\n", "\t\tint f1, f3;\n\t\tint64_t f2;\n"),
-            (
-                "\t\tfz_append_int32_be(ctx, fzbuf, f2);\n",
-                "\t\tfz_append_byte(ctx, fzbuf, (int)(f2 >> 32) & 0xff);\n\t\tfz_append_int32_be(ctx, fzbuf, (int)(f2 & 0xffffffff));\n",
-            ),
-            ("\t\tpdf_array_push_int(ctx, w, 4);\n", "\t\tpdf_array_push_int(ctx, w, 5);\n"),
-        ],
-    },
-];
-
-impl Patch {
-    fn apply(&self, mupdf: &Path) -> PathBuf {
-        let source = mupdf.join("source/pdf").join(self.file);
-        let mut text = fs::read_to_string(&source).unwrap().replace("\r\n", "\n");
-        for (old, new) in self.edits {
-            assert_eq!(text.matches(old).count(), 1, "patch for {} does not apply: {old:?}", self.file);
-            text = text.replacen(old, new, 1);
-        }
-        let target = PathBuf::from(env::var("OUT_DIR").unwrap()).join(self.file);
-        fs::write(&target, text).unwrap();
-        target
-    }
-}
 
 struct Library<'a> {
     root: &'a Path,
