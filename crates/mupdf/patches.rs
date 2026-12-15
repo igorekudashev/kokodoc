@@ -84,6 +84,15 @@ static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
 "#,
             ),
             Replace(3, "fz_free(ctx, entry->title);\n", "fz_free(ctx, entry->title), fz_free(ctx, entry->seen);\n"),
+            // Undo forgets loaded fonts and pictures whose objects it changes, but taking back an operation
+            // did not: a font that had grown meanwhile still seemed to have its new letters.
+            Replace(
+                1,
+                "\tswap_fragments(ctx, doc, entry);\n\n\t/* And discard entry. */\n",
+                "\tswap_fragments(ctx, doc, entry);\n\tpdf_drop_page_tree_internal(ctx, doc);\n\t{\n\t\tpdf_journal_fragment *frag;\n\
+                 \t\tfor (frag = entry->head; frag; frag = frag->next)\n\
+                 \t\t\tpdf_purge_object_from_store(ctx, doc, frag->obj_num);\n\t}\n\n\t/* And discard entry. */\n",
+            ),
             Between(
                 "static void resolve_undo(",
                 "/* Call this to end an operation. */",

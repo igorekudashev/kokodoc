@@ -1,8 +1,10 @@
 //! Random changes of texts and pictures on real files: `fuzz [--rounds N] [--seed N] FILE...`
 //!
 //! Looks for crashes and for changes that do not arrive on the page as they should. Every change is checked by
-//! reading the page again and is then taken back.
+//! reading the page again. Most are taken back; some stay, or are undone and redone, so that later changes
+//! build on them.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use koko_engine::content::{
@@ -92,6 +94,25 @@ fn count_letters(page: &PageModel) -> usize {
     letters(page.glyphs.iter().flat_map(|g| g.glyph.text().collect::<Vec<_>>())).chars().count()
 }
 
+/// Letters of our own fonts that would stay invisible. `own` collects the fonts that were not there before.
+fn invisible(doc: &Document, before: &PageModel, after: &PageModel, own: &mut HashSet<i32>) -> String {
+    let known: HashSet<Option<i32>> = before.fonts.iter().map(|f| f.object).collect();
+    own.extend(after.fonts.iter().filter(|f| !known.contains(&f.object)).filter_map(|f| f.object));
+    let mut missing = String::new();
+    for (number, font) in after.fonts.iter().enumerate() {
+        let Some(object) = font.object.filter(|o| own.contains(o)) else { continue };
+        let loaded = doc.load_font(&doc.object(object).unwrap(), None).unwrap();
+        let glyphs = after.glyphs.iter().filter(|g| after.shows[g.show].state.font == Some(number));
+        missing.extend(
+            glyphs
+                .filter(|g| !loaded.has_shape(g.glyph.cid))
+                .flat_map(|g| g.glyph.text().collect::<Vec<_>>())
+                .filter(|c| !c.is_whitespace() && !('\u{200b}'..='\u{200f}').contains(c)),
+        );
+    }
+    missing
+}
+
 fn main() {
     let (mut files, mut rounds, mut seed) = (Vec::new(), 20usize, 1u64);
     let mut args = std::env::args().skip(1);
@@ -110,6 +131,7 @@ fn main() {
         doc.enable_journal().unwrap();
         let mut editor = Editor::default();
         let pages = doc.page_count().unwrap();
+        let mut own = HashSet::new();
         for _ in 0..rounds {
             let index = random.next(pages);
             let page = read_page(&doc, index).unwrap();
@@ -153,11 +175,17 @@ fn main() {
                         } else if found.abs_diff(expected) > shadows {
                             Some(format!("{found} letters instead of {expected} ({shadows} copies)"))
                         } else {
-                            None
+                            let hidden = invisible(&doc, &page, &after, &mut own);
+                            (!hidden.is_empty()).then(|| format!("invisible letters: {hidden}"))
                         }
                     }
                 };
-                doc.abandon_operation().unwrap();
+                let stays = problem.is_none() && random.next(3) == 0;
+                if stays {
+                    doc.end_operation().unwrap()
+                } else {
+                    doc.abandon_operation().unwrap()
+                }
                 texts += 1;
                 if let Some(problem) = problem {
                     bad += 1;
@@ -169,6 +197,13 @@ fn main() {
                     );
                 }
             }
+            if doc.undo_state().unwrap().0 > 0 && random.next(4) == 0 {
+                doc.undo().unwrap();
+                if random.next(2) == 0 {
+                    doc.redo().unwrap();
+                }
+            }
+            let page = read_page(&doc, index).unwrap();
             if !page.images.is_empty() {
                 let number = random.next(page.images.len());
                 doc.begin_operation("fuzz").unwrap();

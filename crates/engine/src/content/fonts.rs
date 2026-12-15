@@ -135,7 +135,8 @@ impl FontBook {
             entry.chars.entry(gid).or_insert(c);
         }
 
-        let descendant = font.get("DescendantFonts").and_then(|d| d.at(0)).ok_or_else(|| Error::new("damaged font"))?;
+        let descendants = font.get("DescendantFonts").ok_or_else(|| Error::new("damaged font"))?;
+        let descendant = descendants.at(0).ok_or_else(|| Error::new("damaged font"))?;
         let present = embedded_glyphs(&descendant);
         let wanted: BTreeSet<u32> = present.iter().copied().chain(glyphs.iter().map(|g| g.0)).collect();
         if wanted.len() == present.len() {
@@ -163,6 +164,9 @@ impl FontBook {
         let chars = wanted.iter().filter_map(|g| Some((*g, *entry.chars.get(g)?)));
         let to_unicode = font.get("ToUnicode").ok_or_else(|| Error::new("damaged font"))?;
         doc.update_stream(&to_unicode, to_unicode_map(chars).as_bytes(), false)?;
+        // MuPDF keeps loaded fonts until their object changes, now and whenever this step is undone or redone.
+        // Without this "change" new letters would stay invisible.
+        font.set("DescendantFonts", &descendants)?;
         Ok(font)
     }
 }
@@ -380,10 +384,24 @@ mod tests {
 
         let (a, b) = (glyph(&mut book, 'Ж'), glyph(&mut book, '-'));
         let object = doc.operation("one", |d| Ok(book.embed(d, face, &[a])?.number().unwrap())).unwrap();
+        assert_eq!(text(&doc, object, &[a.0]), "Ж");
         doc.operation("two", |d| book.embed(d, face, &[a, b]).map(drop)).unwrap();
-        assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-");
+        assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-", "a font that is in use grows");
 
         doc.undo().unwrap();
+        assert_eq!(text(&doc, object, &[a.0]), "Ж");
+        doc.redo().unwrap();
+        assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-");
+        doc.undo().unwrap();
+
+        // What was loaded during an operation that is taken back does not count any more.
+        doc.begin_operation("a version that nobody wanted").unwrap();
+        book.embed(&doc, face, &[b]).unwrap();
+        assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-");
+        doc.abandon_operation().unwrap();
+        let font = doc.load_font(&doc.object(object).unwrap(), None).unwrap();
+        assert!(font.has_shape(a.0) && !font.has_shape(b.0));
+        drop(font);
         doc.operation("again", |d| book.embed(d, face, &[b]).map(drop)).unwrap();
         assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-", "the glyph lost by undo is added again");
 
