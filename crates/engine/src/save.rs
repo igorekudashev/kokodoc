@@ -78,6 +78,21 @@ fn complete() -> SaveOptions {
 /// Removing unused objects follows references recursively; a long list of bookmarks goes deep.
 const SAVE_STACK: usize = 256 << 20;
 
+/// Writes a document to a temporary file that has no damages, and opens it. Objects that cannot be read are left
+/// out.
+pub(crate) fn rewrite(doc: Document, password: Option<String>) -> Result<(TempFile, Source, Document)> {
+    doc.repair()?;
+    let repaired = TempFile::near(&std::env::temp_dir().join("koko-pdf"));
+    let options = SaveOptions { garbage: 1, use_object_streams: false, ..complete() };
+    let file = repaired.path().to_owned();
+    let thread = std::thread::Builder::new().name("repair".into()).stack_size(SAVE_STACK);
+    let write = thread.spawn(move || doc.save_full(&file, &options, None)).expect("cannot start a thread");
+    write.join().unwrap_or_else(|_| Err(Error::new("the file is too damaged to be changed")))?;
+    let source = Source { contents: Contents::File(repaired.path().to_owned()), password };
+    let doc = source.open()?;
+    Ok((repaired, source, doc))
+}
+
 impl Actor {
     /// Changes can only be added to an intact file. A damaged one is first written anew to a temporary file,
     /// which from then on takes its place.
@@ -86,11 +101,7 @@ impl Actor {
         if self.doc.info()?.can_save_incrementally {
             return Ok(());
         }
-        let repaired = TempFile::near(&std::env::temp_dir().join("koko-pdf"));
-        let options = SaveOptions { garbage: 0, use_object_streams: false, ..complete() };
-        base.open()?.save_full(repaired.path(), &options, None)?;
-        let source = Source { contents: Contents::File(repaired.path().to_owned()), password: self.password.clone() };
-        let doc = source.open()?;
+        let (repaired, source, doc) = rewrite(base.open()?, self.password.clone())?;
         if doc.page_count()? != self.pages.len() {
             return Err(Error::new("the file is too damaged to be changed"));
         }
@@ -145,7 +156,11 @@ impl Actor {
     pub(crate) fn snapshot(&self, near: &Path, progress: &SaveProgress) -> Result<Snapshot> {
         let spare = TempFile::near(near);
         if let Some(base) = self.base.as_ref().filter(|_| !self.is_modified()) {
-            return Ok(Snapshot { doc: base.open()?, _changes: spare });
+            let doc = base.open()?;
+            if self.doc.info()?.was_repaired {
+                doc.repair()?;
+            }
+            return Ok(Snapshot { doc, _changes: spare });
         }
         let file_len = self.doc.info()?.file_size;
         let changes = self.doc.changes(spare.path(), Some(progress))?;
@@ -234,12 +249,12 @@ impl Actor {
     /// A file was written, or could not be.
     pub(crate) fn written(&mut self, action: Action, target: PathBuf, result: Result<()>) {
         self.writing = false;
-        self.shared.update(|s| s.busy = None);
         let result = match (action, result) {
             (Action::SaveAs, Ok(())) => self.continue_with(&target).map(|()| Notice::Saved(target)),
             (_, Ok(())) => Ok(Notice::Extracted(target)),
             (_, Err(e)) => Err(e),
         };
+        self.shared.update(|s| s.busy = None);
         match result {
             Ok(notice) => self.shared.notify(notice),
             Err(e) => self.fail(action, e),

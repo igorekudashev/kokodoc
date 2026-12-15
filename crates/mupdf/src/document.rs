@@ -55,6 +55,13 @@ pub struct DocInfo {
 pub type PageInfo = ffi::kk_page_info;
 pub type ListStats = ffi::kk_list_stats;
 
+impl PageInfo {
+    /// The file is damaged: there is nothing in the place of this page.
+    pub fn is_missing(&self) -> bool {
+        self.object == 0
+    }
+}
+
 /// Progress of a running save, shared between threads.
 pub type SaveProgress = ffi::kk_save_progress;
 
@@ -217,6 +224,12 @@ impl Document {
     /// Frees parsed objects that are not in use. Only for documents without changes.
     pub fn minimize(&self) {
         unsafe { ffi::kk_minimize(ctx(), self.raw()) }
+    }
+
+    /// Looks for all objects in the whole file instead of trusting its table of objects, unless that has been
+    /// done before. Not possible for a document with a history.
+    pub fn repair(&self) -> Result<()> {
+        check(unsafe { ffi::kk_repair(ctx(), self.raw()) })
     }
 
     pub fn needs_password(&self) -> bool {

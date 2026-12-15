@@ -1,7 +1,8 @@
 //! Document model, background rendering and content editing of koko-pdf, without user interface.
 //!
 //! * [`session`] - an open document as the interface sees it: commands and status;
-//! * `actor`, [`edits`], `save` - the document thread: history, page operations, writing files;
+//! * `actor`, [`edits`], `save`, `rescue` - the document thread: history, page operations, writing files,
+//!   damaged files;
 //! * `drafts` - changing what is on a page while the user watches;
 //! * [`objects`] - what can be edited on a page, for the interface;
 //! * [`images`] - picture files as contents of a document;
@@ -32,6 +33,7 @@ pub mod print;
 pub mod printer;
 pub mod readers;
 pub mod render;
+mod rescue;
 mod save;
 pub mod search;
 pub mod session;

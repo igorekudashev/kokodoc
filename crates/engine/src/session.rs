@@ -553,6 +553,12 @@ impl Session {
         }
     }
 
+    /// Calls `done` when everything that was asked for until now has been carried out, except for work that goes
+    /// on in the background: see [`Status::busy`] and [`Status::printing`].
+    pub fn when_done(&self, done: impl FnOnce() + Send + 'static) {
+        self.shared.read_document(move |_, _| done());
+    }
+
     /// Pictures and texts of a page that can be edited; `None` while they are being loaded.
     pub fn page_objects(&self, page: PageKey, grouping: Grouping) -> Option<Arc<PageObjects>> {
         let mut objects = self.shared.objects.lock().unwrap();

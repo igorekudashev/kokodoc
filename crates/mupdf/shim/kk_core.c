@@ -532,6 +532,17 @@ void kk_drop_document(fz_context *ctx, pdf_document *doc)
 	pdf_drop_document(ctx, doc);
 }
 
+/* Looks for all objects in the whole file instead of trusting its table of objects. */
+int kk_repair(fz_context *ctx, pdf_document *doc)
+{
+	fz_try(ctx)
+		if (!doc->repair_attempted)
+			pdf_repair_xref(ctx, doc);
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
+
 /* Drops parsed objects that nobody uses; they are read again when needed. */
 void kk_minimize(fz_context *ctx, pdf_document *doc)
 {

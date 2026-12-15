@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, Result};
+use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, PageInfo, Result};
 
 use crate::attachments;
 use crate::content::Editor;
@@ -13,7 +13,8 @@ use crate::drafts::{self, OUTDATED, OpenDraft, PictureEdit};
 use crate::edits::{self, Edit, Insertion, NewFile, PasswordNeeded};
 use crate::pages::{FileId, PageEntry, PageId, PageKey, PageSource, PageTable};
 use crate::readers::{Contents, Source};
-use crate::save::TempFile;
+use crate::rescue;
+use crate::save::{self, TempFile};
 use crate::session::{Action, Command, Notice, Phase, Shared};
 
 /// One step of the history. MuPDF keeps the old objects; this is the same for the list of pages. Undoing and
@@ -160,20 +161,40 @@ impl Actor {
     fn open(shared: &Arc<Shared>, commands: &Receiver<Command>, path: &Path) -> Result<Option<Self>> {
         let source = Source { contents: Contents::File(path.to_owned()), password: None };
         let Some((doc, source)) = open_with_password(shared, commands, source, path)? else { return Ok(None) };
-        let count = doc.page_count()?;
-        if count == 0 {
-            return Err(Error::new("the document has no pages"));
+        let info = doc.info()?;
+        if info.was_repaired && !rescue::is_complete(&doc) {
+            return Self::rescue(shared, doc, source, path).map(Some);
         }
-        doc.enable_journal()?;
-        let mut actor = Self::new(shared, doc, Some(source), Some(path.to_owned()));
-        let info = actor.doc.info()?;
+        match Self::show(shared, doc, source.clone(), path, None, info)? {
+            Some(actor) => Ok(Some(actor)),
+            None => Self::rescue(shared, source.open()?, source, path).map(Some),
+        }
+    }
 
+    /// Publishes the pages of an opened file. `None`: some of them cannot be found.
+    fn show(
+        shared: &Arc<Shared>,
+        doc: Document,
+        source: Source,
+        path: &Path,
+        base_file: Option<TempFile>,
+        info: DocInfo,
+    ) -> Result<Option<Self>> {
         // The first pages are measured at once; until the rest is done they are assumed to be similar.
-        let first = actor.doc.page_infos(0, count.min(FIRST_MEASURED))?;
+        let count = doc.page_count().unwrap_or(0);
+        let first = doc.page_infos(0, count.min(FIRST_MEASURED))?;
+        // Reading the pages can show that the file is damaged, and MuPDF may have repaired it on the way.
+        let found_damage = doc.info()?.was_repaired && !info.was_repaired;
+        if first.is_empty() || first.iter().any(PageInfo::is_missing) || found_damage {
+            return Ok(None);
+        }
         let guess = |i: usize| {
             let known = first.get(i);
             PageEntry { measured: known.is_some(), ..PageEntry::new(known.unwrap_or(&first[0])) }
         };
+        doc.enable_journal()?;
+        let mut actor = Self::new(shared, doc, Some(source), Some(path.to_owned()));
+        actor.base_file = base_file;
         actor.pages.entries = (0..count).map(guess).collect();
         shared.update(|s| {
             s.info = info;
@@ -188,22 +209,39 @@ impl Actor {
             s.outline = Arc::new(outline);
             s.signed = signed;
         });
-        actor.measure(FIRST_MEASURED.min(count));
-        Ok(Some(actor))
+        Ok(actor.measure(first.len()).then_some(actor))
+    }
+
+    /// Opens a file in which pages are missing. Those that can be found go to a file of their own, so that all
+    /// threads see the same.
+    fn rescue(shared: &Arc<Shared>, doc: Document, source: Source, path: &Path) -> Result<Self> {
+        doc.repair()?;
+        if !rescue::is_complete(&doc) {
+            rescue::rescue_pages(&doc)?;
+        }
+        let (file, source, doc) = save::rewrite(doc, source.password)?;
+        let info = DocInfo { was_repaired: true, can_save_incrementally: false, ..doc.info()? };
+        let actor = Self::show(shared, doc, source, path, Some(file), info)?;
+        actor.ok_or_else(|| Error::new("the document has no pages"))
     }
 
     /// Reads the sizes of the remaining pages in chunks, so that a huge document is usable immediately.
-    fn measure(&mut self, mut from: usize) {
+    /// `false`: a page cannot be found.
+    fn measure(&mut self, mut from: usize) -> bool {
         let count = self.pages.len();
         while from < count {
             let chunk = (count / 16).clamp(512, 8192).min(count - from);
-            let Ok(infos) = self.doc.page_infos(from, chunk) else { return };
+            let Ok(infos) = self.doc.page_infos(from, chunk) else { return false };
+            if infos.iter().any(PageInfo::is_missing) {
+                return false;
+            }
             for (entry, info) in self.pages.entries[from..].iter_mut().zip(&infos) {
                 entry.set_info(info);
             }
             from += chunk;
             self.publish(false);
         }
+        true
     }
 
     /// Puts a new document together.

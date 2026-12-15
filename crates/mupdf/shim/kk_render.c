@@ -38,14 +38,19 @@ static void page_info(fz_context *ctx, pdf_obj *page, kk_page_info *out)
 	out->to_view = ctm;
 }
 
-/* Fills `out` for pages [first, first + count). A damaged page gets a Letter-sized placeholder. */
+/* Fills `out` for pages [first, first + count). A missing page gets a placeholder without an object number. */
 int kk_page_infos(fz_context *ctx, pdf_document *doc, int first, int count, kk_page_info *out)
 {
 	int i;
 	for (i = 0; i < count; i++)
 	{
 		fz_try(ctx)
-			page_info(ctx, pdf_lookup_page_obj(ctx, doc, first + i), &out[i]);
+		{
+			pdf_obj *page = pdf_lookup_page_obj(ctx, doc, first + i);
+			if (!pdf_is_dict(ctx, page))
+				fz_throw(ctx, FZ_ERROR_FORMAT, "page is missing");
+			page_info(ctx, page, &out[i]);
+		}
 		fz_catch(ctx)
 		{
 			kk_fail(ctx);

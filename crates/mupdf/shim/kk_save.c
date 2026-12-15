@@ -158,6 +158,9 @@ int kk_save_full(fz_context *ctx, pdf_document *doc, const wchar_t *path, const 
 	if (o->user_password)
 		fz_strlcpy(opts.upwd_utf8, o->user_password, sizeof opts.upwd_utf8);
 
+	/* See the patch of pdf-repair.c: from here on an object that cannot be read is simply missing. */
+	doc->repair_attempted = 1;
+
 	fz_try(ctx)
 	{
 		kk_writer_open(ctx, &w, path, CREATE_ALWAYS);

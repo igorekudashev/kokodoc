@@ -44,8 +44,8 @@ pub struct Tab {
     pub close_when_saved: bool,
     /// The last step was undone or redone: show the place that has changed.
     pub reveal_change: bool,
-    /// What has to be said about the document when it opens has been said.
-    pub welcomed: bool,
+    /// The user has been told that the file is damaged.
+    pub warned: bool,
     /// Name proposed for a new document.
     pub suggested_name: String,
     seen: Arc<PageTable>,
@@ -68,7 +68,7 @@ impl Tab {
             pages_active: false,
             close_when_saved: false,
             reveal_change: false,
-            welcomed: false,
+            warned: false,
             suggested_name: "Новый документ".into(),
             seen: Arc::default(),
             search_again: false,

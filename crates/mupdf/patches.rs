@@ -49,6 +49,45 @@ pub const PATCHES: &[Patch] = &[
             Replace(1, "len > doc->file_size)", "len > kk_readable_length(doc))"),
         ],
     },
+    // Damaged files. One object that cannot be read made MuPDF give up the whole file, or everything behind this
+    // object. Now only the object itself is lost. (If the list of pages is missing then, the engine makes a new
+    // one.)
+    // Meeting such an object later, MuPDF used to read the file again from the beginning: all changes that were
+    // not saved would have been lost without a word. This must not happen to a document that is being changed.
+    Patch {
+        file: "source/pdf/pdf-repair.c",
+        edits: &[
+            Replace(
+                1,
+                "\tif (doc->repair_attempted)\n",
+                "\tif (doc->repair_attempted || doc->journal || doc->save_in_progress)\n",
+            ),
+            Replace(
+                1,
+                "\t\t\t\t\tif (roots->len == 0 ||\n\t\t\t\t\t\terrcode == FZ_ERROR_TRYLATER ||\n",
+                "\t\t\t\t\tif (errcode == FZ_ERROR_TRYLATER ||\n",
+            ),
+            Replace(
+                1,
+                "\t\t\t\t\tfz_warn(ctx, \"cannot parse object (%d %d R) - ignoring rest of file\", num, gen);\n\t\t\t\t\tbreak;\n",
+                "\t\t\t\t\tfz_warn(ctx, \"cannot parse object (%d %d R) - skipping it\", num, gen);\n\t\t\t\t\tnum = gen = 0;\n\t\t\t\t\tcontinue;\n",
+            ),
+            Replace(
+                1,
+                "\t\t\t\tdict = pdf_load_object(ctx, doc, list[i].num);\n\n\t\t\t\tfz_try(ctx)\n\t\t\t\t{\n\t\t\t\t\tlength =",
+                "\t\t\t\tfz_try(ctx)\n\t\t\t\t\tdict = pdf_load_object(ctx, doc, list[i].num);\n\t\t\t\tfz_catch(ctx)\n\t\t\t\t{\n\
+                 \t\t\t\t\tfz_rethrow_if(ctx, FZ_ERROR_TRYLATER);\n\t\t\t\t\tfz_rethrow_if(ctx, FZ_ERROR_SYSTEM);\n\
+                 \t\t\t\t\tfz_report_error(ctx);\n\t\t\t\t\tentry = pdf_get_populating_xref_entry(ctx, doc, list[i].num);\n\
+                 \t\t\t\t\tentry->type = 'f';\n\t\t\t\t\tentry->ofs = entry->stm_ofs = 0;\n\t\t\t\t\tcontinue;\n\t\t\t\t}\n\n\
+                 \t\t\t\tfz_try(ctx)\n\t\t\t\t{\n\t\t\t\t\tlength =",
+            ),
+            Replace(
+                1,
+                "\t\t\tdict = pdf_load_object(ctx, doc, i);\n\t\t\tfz_try(ctx)\n\t\t\t{\n\t\t\t\tif (pdf_name_eq(",
+                "\t\t\tdict = NULL;\n\t\t\tfz_var(dict);\n\t\t\tfz_try(ctx)\n\t\t\t{\n\t\t\t\tdict = pdf_load_object(ctx, doc, i);\n\t\t\t\tif (pdf_name_eq(",
+            ),
+        ],
+    },
     // Undo history. Before every change MuPDF walked through all objects already changed by the operation, so
     // inserting or rotating thousands of pages took minutes. One bit per object answers the question at once.
     Patch {

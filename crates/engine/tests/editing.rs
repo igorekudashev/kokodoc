@@ -300,6 +300,33 @@ fn damaged_files_are_changed_and_saved_under_a_name() {
     assert_eq!(std::fs::read(&path).unwrap(), data);
 }
 
+/// The list of pages is gone, and the end of the file with the catalogue as well.
+#[test]
+fn pages_are_found_without_their_list() {
+    let (path, result) = (temp("edit-no-list.pdf"), temp("edit-rescued.pdf"));
+    book(&path, 6, None);
+    let classic = SaveOptions { garbage: 1, compress: true, use_object_streams: false, encryption: Encryption::Keep };
+    Document::open(&path).unwrap().save_full(&result, &classic, None).unwrap();
+    let mut data = std::fs::read(&result).unwrap();
+    let find = |data: &[u8], what: &[u8]| data.windows(what.len()).position(|w| w == what).expect("not in the file");
+    for what in [&b"/Kids"[..], b"/Catalog"] {
+        let at = find(&data, what);
+        data[at..at + what.len()].fill(b' ');
+    }
+    data.truncate(data.len() - 150);
+    std::fs::write(&path, &data).unwrap();
+
+    let doc = Opened::file(&path);
+    let status = doc.session.status();
+    assert!(status.needs_name && status.info.was_repaired && !status.modified);
+    assert_eq!(doc.texts(), pages(&[1, 2, 3, 4, 5, 6]));
+    doc.session.delete_pages(vec![doc.ids()[1]]);
+    doc.session.save_as(&result);
+    doc.wait("saving", |s| s.path.as_deref() == Some(&result) && !s.modified);
+    assert_eq!(on_disk(&result, None), pages(&[1, 3, 4, 5, 6]));
+    assert_eq!(std::fs::read(&path).unwrap(), data, "the damaged file stays as it was");
+}
+
 #[test]
 fn a_cancelled_save_changes_nothing() {
     let (path, target) = (temp("edit-cancel.pdf"), temp("edit-cancelled.pdf"));

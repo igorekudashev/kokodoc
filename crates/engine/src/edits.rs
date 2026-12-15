@@ -80,7 +80,7 @@ pub(crate) struct Added {
 }
 
 /// Size of a sheet when there is no other page to take it from: A4.
-const A4: [f32; 2] = [595.276, 841.89];
+pub(crate) const A4: [f32; 2] = [595.276, 841.89];
 
 /// Inserted files up to this size are read into memory. The contents of larger ones stay where they are until
 /// the document is saved; meanwhile no other program can change them.

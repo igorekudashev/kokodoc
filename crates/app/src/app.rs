@@ -679,8 +679,8 @@ impl App {
         for tab in &mut self.tabs {
             let status = tab.session.status();
             tab.follow_changes(&status);
-            if status.phase == Phase::Ready && !std::mem::replace(&mut tab.welcomed, true) {
-                damaged |= status.info.was_repaired;
+            if status.info.was_repaired && status.phase == Phase::Ready {
+                damaged |= !std::mem::replace(&mut tab.warned, true);
             }
         }
         if damaged {

@@ -248,6 +248,7 @@ unsafe extern "C" {
     pub fn kk_has_attached_files(ctx: Ctx, doc: Doc) -> c_int;
     pub fn kk_open_memory(ctx: Ctx, data: *const u8, len: usize, out: *mut Doc) -> c_int;
     pub fn kk_drop_document(ctx: Ctx, doc: Doc);
+    pub fn kk_repair(ctx: Ctx, doc: Doc) -> c_int;
     pub fn kk_minimize(ctx: Ctx, doc: Doc);
     pub fn kk_needs_password(ctx: Ctx, doc: Doc) -> c_int;
     pub fn kk_authenticate(ctx: Ctx, doc: Doc, password: *const c_char) -> c_int;

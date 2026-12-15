@@ -507,6 +507,8 @@ int kk_forget_removed_pages(fz_context *ctx, pdf_document *doc)
 {
 	uint8_t *in_use = NULL;
 	fz_var(in_use);
+	/* As in kk_save_full(): damaged objects must not make MuPDF read the file again. */
+	doc->repair_attempted = 1;
 	fz_try(ctx)
 	{
 		int len = pdf_xref_len(ctx, doc);

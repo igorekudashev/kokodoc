@@ -130,13 +130,10 @@ impl Opened {
     /// Waits until all commands sent so far have been carried out; returns the notices.
     pub fn settle(&self) -> Vec<Notice> {
         let (send, receive) = std::sync::mpsc::channel();
-        let last = self.session.status().pages.len().saturating_sub(1);
-        // Reading goes through the same queue as the commands.
-        self.session.collect_text((last, 0), (last, 0), move |_| {
+        self.session.when_done(move || {
             let _ = send.send(());
         });
-        let _ = receive.recv_timeout(Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(30));
+        receive.recv_timeout(Duration::from_secs(20)).expect("the document does not answer");
         self.wait("writing", |s| s.busy.is_none());
         self.session.take_notices()
     }

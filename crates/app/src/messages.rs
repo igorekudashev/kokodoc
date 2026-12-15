@@ -104,6 +104,7 @@ pub fn explain(reason: &str) -> String {
         ("saving was cancelled", "Сохранение отменено."),
         ("the document has no pages", "В документе нет ни одной страницы."),
         ("at least one page has to remain", "В документе должна остаться хотя бы одна страница."),
+        ("does not have all pages", "Файл повреждён так, что при записи потерялись бы страницы."),
         ("too damaged to be changed", "Файл повреждён слишком сильно, чтобы его править."),
         ("out of memory", "Не хватает памяти."),
         ("unknown image file format", "Это не PDF и не картинка известного вида."),
