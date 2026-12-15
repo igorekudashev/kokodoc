@@ -3,16 +3,21 @@
 //! While a text is edited or a picture is dragged, an undo operation of the document stays open. Every version of the text first takes
 //! back the previous one and is then applied to the original page, so the page always shows exactly what will
 //! be saved. Finishing closes the operation: the whole editing session becomes one step of the history.
+//!
+//! Interpreting a large drawing again for every letter would take too long. Such a page is interpreted once
+//! without the text, and the versions of the text are drawn above it (see [`Shortcut`]). When the text is
+//! finished, the page is drawn as it really is.
 
 use std::sync::Arc;
 
-use koko_mupdf::{Document, Error, Matrix, Point, Result};
+use koko_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Point, Rect, Result};
 
 use crate::actor::Actor;
-use crate::content::{Editor, PageModel, TextBlock, layout, read_page};
+use crate::content::{Editor, PageModel, TextBlock, TextChange, layout, read_page};
 use crate::images::{self, PictureSource};
 use crate::objects::{Draft, TextEdit, TextTarget, blocks, unit_quad};
-use crate::pages::{PageEntry, PageId, PageKey};
+use crate::pages::{Likeness, PageEntry, PageId, PageKey};
+use crate::render::PageWeight;
 use crate::safety::guarded;
 use crate::session::Action;
 
@@ -94,6 +99,17 @@ pub(crate) struct OpenDraft {
     to_view: Matrix,
     /// An operation with changes is open.
     applied: bool,
+    shortcut: Option<Shortcut>,
+}
+
+/// For pages that take long to interpret.
+struct Shortcut {
+    /// The page before the change.
+    whole: Arc<DisplayList>,
+    /// The page without what is being changed, and the glyphs that are missing in it.
+    rest: Option<(Vec<usize>, Arc<DisplayList>)>,
+    /// The last version and the area in which it differs from the original.
+    drawn: Option<(DisplayList, Rect)>,
 }
 
 impl OpenDraft {
@@ -111,6 +127,47 @@ impl OpenDraft {
             _ => false,
         };
         self.page == edit.page() && same_subject
+    }
+}
+
+impl Shortcut {
+    /// Makes sure that `rest` is the page without the glyphs that the change removes, or without the picture.
+    fn prepare(
+        &mut self,
+        doc: &Document,
+        editor: &mut Editor,
+        index: usize,
+        model: &PageModel,
+        change: Option<&TextChange>,
+        picture: Option<usize>,
+    ) -> Result<()> {
+        let removed = change.map_or(&[][..], |c| &c.remove);
+        if self.rest.as_ref().is_some_and(|(known, _)| known == removed) {
+            return Ok(());
+        }
+        let rest = if removed.is_empty() && picture.is_none() {
+            self.whole.clone()
+        } else {
+            // Taken back at once.
+            let _operation = doc.begin_operation("Draft")?;
+            if let Some(change) = change {
+                let nothing = TextChange { runs: Vec::new(), at: None, ..change.clone() };
+                editor.apply(doc, index, model, &nothing)?;
+            } else if let Some(picture) = picture {
+                editor.remove_picture(doc, index, model, picture)?;
+            }
+            Arc::new(doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)?)
+        };
+        self.rest = Some((removed.to_vec(), rest));
+        Ok(())
+    }
+
+    /// `area`: where the page differs from the original, in view space.
+    fn show(&mut self, above: &DisplayList, area: Rect) {
+        // Letters can be larger than their font says.
+        let margin = (0.5 * area.height().min(area.width())).clamp(2.0, 40.0);
+        let area = Rect::new(area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin);
+        self.drawn = self.rest.as_ref().map(|(_, rest)| (rest.covered_by(above), area));
     }
 }
 
@@ -227,7 +284,12 @@ impl Actor {
         self.pages.entries[draft.index] = draft.before;
         if draft.applied {
             let info = self.doc.page_info(draft.index);
-            self.pages.entries[draft.index].change(&info?);
+            let entry = &mut self.pages.entries[draft.index];
+            entry.change(&info?);
+            if let Some((list, area)) = draft.shortcut.as_mut().and_then(|s| s.drawn.take()) {
+                entry.like = Some(Likeness { key: draft.before.key, area });
+                self.shared.renderer().finish_list(self.shared.id, entry.key, Ok(list));
+            }
         }
         self.draft = Some(draft);
         Ok(Draft { number, ..result? })
@@ -253,17 +315,37 @@ impl Actor {
             }
             _ => (Draft::default(), None),
         };
-        let operation = doc.begin_operation("Draft")?;
         let editor = &mut self.editor;
-        match (change, edit) {
-            (Some(change), _) => editor.apply(doc, index, model, &change)?,
-            (None, DraftEdit::Picture { picture, matrix, .. }) => {
-                editor.place_picture(doc, index, model, *picture, &matrix.then(&from_view))?;
+        let place = match edit {
+            DraftEdit::Picture { picture, matrix, .. } => Some((*picture, matrix.then(&from_view))),
+            DraftEdit::Text(_) => None,
+        };
+        if let Some(shortcut) = &mut draft.shortcut {
+            shortcut.prepare(doc, editor, index, model, change.as_ref(), place.map(|p| p.0))?;
+        }
+        let operation = doc.begin_operation("Draft")?;
+        let mut above = None;
+        if let Some(change) = &change {
+            editor.apply(doc, index, model, change)?;
+            if draft.shortcut.is_some() {
+                let mut area = change.bounds;
+                let removed = change.remove.iter().map(|&g| model.glyphs[g].quad.bounds());
+                removed.for_each(|r| area = area.union(&r));
+                above = Some((editor.text_alone(doc, model, change, &draft.to_view)?, area));
             }
-            (None, _) => {}
+        } else if let Some((picture, place)) = place {
+            editor.place_picture(doc, index, model, picture, &place)?;
+            if draft.shortcut.is_some() {
+                let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
+                let area = place.apply_rect(&unit).union(&model.images[picture].matrix.apply_rect(&unit));
+                above = Some((editor.picture_alone(doc, model, picture, &place, &draft.to_view)?, area));
+            }
         }
         operation.leave_open();
         draft.applied = true;
+        if let (Some(shortcut), Some((above, area))) = (&mut draft.shortcut, above) {
+            shortcut.show(&above, draft.to_view.apply_rect(&area));
+        }
         Ok(answer)
     }
 
@@ -303,7 +385,14 @@ impl Actor {
                 Subject::Text(edit.target.clone(), Box::new(block))
             }
         };
-        Ok(OpenDraft { page, subject, index, before: self.pages.entries[index], model, to_view, applied: false })
+        let before = self.pages.entries[index];
+        let whole = self.shared.renderer().cached_list(self.shared.id, before.key);
+        let shortcut = whole.filter(|list| PageWeight::of(list.stats()) == PageWeight::Vector).map(|whole| Shortcut {
+            whole,
+            rest: None,
+            drawn: None,
+        });
+        Ok(OpenDraft { page, subject, index, before, model, to_view, applied: false, shortcut })
     }
 
     /// Ends editing: the last version becomes a step of the history or is taken back.
@@ -312,6 +401,12 @@ impl Actor {
         *self.shared.draft.lock() = None;
         let is_kept = draft.applied && keep && self.doc.end_operation().is_ok();
         if is_kept && self.doc.undo_state().is_ok_and(|(position, _)| position > self.steps_done()) {
+            // From now on the page is shown as it really is.
+            if self.pages.entries[draft.index].like.is_some()
+                && let Ok(info) = self.doc.page_info(draft.index)
+            {
+                self.pages.entries[draft.index].change(&info);
+            }
             let action = match draft.subject {
                 Subject::Text(TextTarget::New { .. }, _) => Action::AddText,
                 Subject::Text(TextTarget::Existing { .. }, _) => Action::EditText,

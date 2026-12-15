@@ -30,12 +30,20 @@ pub enum Spot {
     Panel,
 }
 
+/// Whether a picture shows a part of `area` (in points).
+fn covers(id: &TileId, area: &koko_engine::pdf::Rect) -> bool {
+    let scale = id.scale();
+    let (x, y) = (id.x as f32 / scale, id.y as f32 / scale);
+    let (width, height) = (id.width as f32 / scale, id.height as f32 / scale);
+    x < area.x1 && x + width > area.x0 && y < area.y1 && y + height > area.y0
+}
+
 #[derive(Default)]
 pub struct TileCache {
     tiles: HashMap<TileId, Cached>,
     /// The last version of a page that was shown completely. While a page is being edited it stands in for
     /// the next version until that is drawn; otherwise the page would flicker with every letter.
-    complete: HashMap<(PageId, Spot), (PageKey, f32, f32)>,
+    complete: HashMap<(PageId, Spot), PageEntry>,
     by_page: HashMap<PageKey, Vec<TileId>>,
     weights: HashMap<PageKey, PageWeight>,
     arrived: VecDeque<Tile>,
@@ -112,14 +120,35 @@ impl TileCache {
 
     /// All pictures that the page needs at a place are there.
     pub fn is_complete(&mut self, page: &PageEntry, spot: Spot) {
-        self.complete.insert((page.id, spot), (page.key, page.width, page.height));
+        self.complete.insert((page.id, spot), *page);
     }
 
     /// The version of a page that is shown while the present one is not ready.
-    fn stand_in(&self, page: &PageEntry, spot: Spot) -> Option<PageKey> {
-        let &(key, width, height) = self.complete.get(&(page.id, spot))?;
-        let same_size = width == page.width && height == page.height;
-        (key != page.key && same_size && self.by_page.contains_key(&key)).then_some(key)
+    fn stand_in(&self, page: &PageEntry, spot: Spot) -> Option<&PageEntry> {
+        let old = self.complete.get(&(page.id, spot))?;
+        let same_size = old.width == page.width && old.height == page.height;
+        (old.key != page.key && same_size && self.by_page.contains_key(&old.key)).then_some(old)
+    }
+
+    /// All pictures that belong to a page, including those of another one that looks the same there.
+    fn pictures(&self, page: &PageEntry) -> Vec<TileId> {
+        let mut ids = self.by_page.get(&page.key).cloned().unwrap_or_default();
+        if let Some(like) = &page.like {
+            let others = self.by_page.get(&like.key).into_iter().flatten();
+            ids.extend(others.filter(|id| !covers(id, &like.area)));
+        }
+        ids
+    }
+
+    /// How hard a page is to draw, as far as it is known.
+    fn weight(&self, doc: u64, renderer: &Renderer, page: &PageEntry) -> PageWeight {
+        let known = |key: PageKey| {
+            // The page may be interpreted already without having been drawn.
+            let list = || renderer.cached_list(doc, key).map(|l| PageWeight::of(l.stats()));
+            self.weights.get(&key).copied().or_else(list)
+        };
+        let earlier = self.complete.get(&(page.id, Spot::Main)).map(|old| old.key);
+        known(page.key).or_else(|| earlier.and_then(known)).unwrap_or(PageWeight::Light)
     }
 
     /// Rectangles needed to show a page at `scale` pixels per point. `visible` limits them to a part of
@@ -133,14 +162,12 @@ impl TileCache {
         visible: Rect,
     ) -> Vec<(TileId, bool)> {
         let (w, h) = ((page.width * scale).ceil().max(1.0), (page.height * scale).ceil().max(1.0));
-        let weight = match self.weights.get(&page.key) {
-            Some(weight) => *weight,
-            // The page may be interpreted already without having been drawn.
-            None => renderer.cached_list(doc, page.key).map_or(PageWeight::Light, |l| PageWeight::of(l.stats())),
-        };
+        let weight = self.weight(doc, renderer, page);
         let mut result = Vec::new();
         let mut add = |id: TileId, tiles: &mut HashMap<TileId, Cached>, frame: u64| {
-            let missing = match tiles.get_mut(&id) {
+            let same = page.like.filter(|like| !tiles.contains_key(&id) && !covers(&id, &like.area));
+            let found = same.map_or(id, |like| id.on(like.key));
+            let missing = match tiles.get_mut(&found) {
                 Some(cached) => {
                     cached.last_used = frame;
                     false
@@ -185,7 +212,7 @@ impl TileCache {
     ///
     /// Every pixel is painted as few times as possible: without a graphics card that takes most of the time.
     pub fn paint(&mut self, painter: &Painter, page: &PageEntry, rect: Rect, scale: f32, spot: Spot, is_sharp: bool) {
-        let mut ids = self.by_page.get(&page.key).cloned().unwrap_or_default();
+        let mut ids = self.pictures(page);
         let difference = |id: &TileId| (id.scale() / scale).ln().abs();
         let covers_page = |id: &TileId| {
             let size = [page.width * id.scale(), page.height * id.scale()];
@@ -195,8 +222,8 @@ impl TileCache {
             ids.retain(|id| id.scale() == scale);
         } else if let Some(old) = self.stand_in(page, spot) {
             // Coarse pictures of the new version would hide sharp ones of the old.
-            ids.retain(|id| id.scale() > 0.9 * scale);
-            ids.extend(&self.by_page[&old]);
+            ids.retain(|id| id.page == page.key && id.scale() > 0.9 * scale);
+            ids.extend(self.pictures(old));
             ids.sort_by(|a, b| {
                 (a.page == page.key).cmp(&(b.page == page.key)).then(difference(b).total_cmp(&difference(a)))
             });

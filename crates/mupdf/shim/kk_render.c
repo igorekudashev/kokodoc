@@ -192,14 +192,51 @@ int kk_page_list(fz_context *ctx, pdf_document *doc, int index, int flags, fz_co
 	return KK_OK;
 }
 
+/*
+ * Interprets operations that are not part of a page, with the resources they refer to. `ctm` leads from their
+ * coordinates to view space.
+ */
+int kk_content_list(fz_context *ctx, pdf_document *doc, const unsigned char *data, size_t len, pdf_obj *resources, const fz_matrix *ctm, fz_display_list **out, kk_list_stats *stats)
+{
+	fz_buffer *contents = NULL;
+	fz_display_list *list = NULL;
+	fz_device *dev = NULL;
+	pdf_processor *proc = NULL;
+
+	fz_var(contents);
+	fz_var(list);
+	fz_var(dev);
+	fz_var(proc);
+
+	fz_try(ctx)
+	{
+		contents = fz_new_buffer_from_copied_data(ctx, data, len);
+		list = fz_new_display_list(ctx, fz_infinite_rect);
+		dev = fz_new_list_device(ctx, list);
+		proc = pdf_new_run_processor(ctx, doc, dev, *ctm, -1, "View", NULL, NULL, NULL, NULL, NULL);
+		pdf_process_glyph(ctx, proc, doc, resources, contents);
+		pdf_close_processor(ctx, proc);
+		fz_close_device(ctx, dev);
+		collect_stats(ctx, list, stats);
+	}
+	fz_always(ctx)
+	{
+		pdf_drop_processor(ctx, proc);
+		fz_drop_device(ctx, dev);
+		fz_drop_buffer(ctx, contents);
+	}
+	fz_catch(ctx)
+	{
+		fz_drop_display_list(ctx, list);
+		return kk_fail(ctx);
+	}
+	*out = list;
+	return KK_OK;
+}
+
 void kk_drop_list(fz_context *ctx, fz_display_list *list)
 {
 	fz_drop_display_list(ctx, list);
-}
-
-fz_display_list *kk_keep_list(fz_context *ctx, fz_display_list *list)
-{
-	return fz_keep_display_list(ctx, list);
 }
 
 /* Lines thinner than this (in pixels) are drawn with this width: keeps hairlines of drawings visible. */
@@ -209,14 +246,15 @@ void kk_set_min_line_width(fz_context *ctx, float width)
 }
 
 /*
- * Rasterises the pixel rectangle (x, y, w, h) of the page scaled by `ctm` into tightly packed RGBA.
- * The background is opaque white, so premultiplied and straight alpha are the same.
+ * Rasterises the pixel rectangle (x, y, w, h) of the page scaled by `ctm` into tightly packed RGBA. The lists
+ * are drawn one above the other. The background is opaque white, so premultiplied and straight alpha are the same.
  */
-int kk_render(fz_context *ctx, fz_display_list *list, const fz_matrix *ctm, int x, int y, int w, int h, uint8_t *rgba, fz_cookie *cookie)
+int kk_render(fz_context *ctx, fz_display_list *const *lists, int count, const fz_matrix *ctm, int x, int y, int w, int h, uint8_t *rgba, fz_cookie *cookie)
 {
 	fz_pixmap *pix = NULL;
 	fz_device *dev = NULL;
 	fz_irect box = fz_make_irect(x, y, x + w, y + h);
+	int i;
 
 	fz_var(pix);
 	fz_var(dev);
@@ -226,7 +264,8 @@ int kk_render(fz_context *ctx, fz_display_list *list, const fz_matrix *ctm, int 
 		pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), box, NULL, 1, rgba);
 		fz_clear_pixmap_with_value(ctx, pix, 255);
 		dev = fz_new_draw_device(ctx, fz_identity, pix);
-		fz_run_display_list(ctx, list, dev, *ctm, fz_rect_from_irect(box), cookie);
+		for (i = 0; i < count; i++)
+			fz_run_display_list(ctx, lists[i], dev, *ctm, fz_rect_from_irect(box), cookie);
 		fz_close_device(ctx, dev);
 	}
 	fz_always(ctx)

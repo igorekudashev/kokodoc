@@ -298,11 +298,22 @@ unsafe extern "C" {
         out: *mut List,
         stats: *mut kk_list_stats,
     ) -> c_int;
+    pub fn kk_content_list(
+        ctx: Ctx,
+        doc: Doc,
+        data: *const u8,
+        len: usize,
+        resources: *mut pdf_obj,
+        ctm: *const Matrix,
+        out: *mut List,
+        stats: *mut kk_list_stats,
+    ) -> c_int;
     pub fn kk_drop_list(ctx: Ctx, list: List);
     pub fn kk_set_min_line_width(ctx: Ctx, width: f32);
     pub fn kk_render(
         ctx: Ctx,
-        list: List,
+        lists: *const List,
+        count: c_int,
         ctm: *const Matrix,
         x: c_int,
         y: c_int,

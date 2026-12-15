@@ -713,8 +713,12 @@ impl EditMode {
                 if status.pages.index_of_id(chosen.page).is_none() {
                     return;
                 }
-                *moved = true;
-                chosen.matrix = dragged(matrix, *handle, (dx, dy), free);
+                let place = dragged(matrix, *handle, (dx, dy), free);
+                // The button is held, but the mouse rests.
+                if std::mem::replace(moved, true) && chosen.matrix == place {
+                    return;
+                }
+                chosen.matrix = place;
                 self.version += 1;
                 session.draft_picture(chosen.page, chosen.key, chosen.index, chosen.matrix, self.version);
             }

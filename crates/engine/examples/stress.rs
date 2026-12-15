@@ -254,7 +254,7 @@ impl Run {
             (TextTarget::Existing { key: entry.key, grouping, index }, chars, text.shape)
         };
         let versions = 1 + self.random.next(4);
-        let before = self.keys();
+        let before = self.entries();
         for number in 1..=versions {
             let at = self.random.next(chars.len() + 1);
             match self.random.next(6) {
@@ -291,9 +291,11 @@ impl Run {
         }
         self.session.finish_draft(keep);
         settle(&self.session)?;
-        let after = self.keys();
-        let others_changed = before.iter().zip(&after).any(|(a, b)| a != b && *a != entry.key);
-        if before.len() != after.len() || others_changed || !keep && before != after {
+        let after = self.entries();
+        // Finishing an older draft can give its page another key.
+        let changed = |(a, b): &(&PageEntry, &PageEntry)| a.key != b.key && a.like.is_none();
+        let changed: Vec<PageId> = before.iter().zip(&after).filter(changed).map(|(a, _)| a.id).collect();
+        if before.len() != after.len() || changed.iter().any(|id| *id != entry.id) || !keep && !changed.is_empty() {
             return Err("typing has changed other pages".into());
         }
         Ok(())

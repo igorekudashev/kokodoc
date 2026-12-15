@@ -36,6 +36,10 @@ impl TileId {
     pub fn scale(&self) -> f32 {
         f32::from_bits(self.scale)
     }
+    /// The same rectangle of another page.
+    pub fn on(self, page: PageKey) -> Self {
+        Self { page, ..self }
+    }
 }
 
 pub struct Tile {

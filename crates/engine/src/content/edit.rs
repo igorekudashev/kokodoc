@@ -9,7 +9,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
-use koko_mupdf::{Document, Error, Matrix, Obj, Point, Rect, Result};
+use koko_mupdf::{DisplayList, Document, Error, Matrix, Obj, Point, Rect, Result};
 
 use super::fonts::{FaceId, FontBook};
 use super::model::*;
@@ -259,29 +259,67 @@ impl<'a> RunWriter<'a> {
     }
 }
 
+/// Writes a text block with the runs.
+fn write_runs(out: &mut Vec<u8>, to_user: &Matrix, runs: &[Run], names: &FontNames) {
+    out.extend_from_slice(b"BT ");
+    let mut writer = RunWriter::new(out, *to_user, None);
+    for run in runs {
+        writer.run(run, names.of(&run.font));
+    }
+    out.extend_from_slice(b"ET ");
+}
+
+/// Resource names of embedded fonts.
+struct FontNames(HashMap<FaceId, Vec<u8>>);
+
+impl FontNames {
+    fn of<'a>(&'a self, font: &'a RunFont) -> &'a [u8] {
+        match font {
+            RunFont::Page(_, name) => name.as_bytes(),
+            RunFont::System(face) => &self.0[face],
+        }
+    }
+}
+
 // ---- applying a change ----
 
 impl Editor {
-    /// Applies a change of text to a page. Must run inside an undo operation.
-    pub fn apply(&mut self, doc: &Document, index: usize, page: &PageModel, change: &TextChange) -> Result<()> {
-        let scope = change.scope;
-        // Fonts first: their resource names are needed in the content.
+    /// Puts the fonts of a change into the document; returns their resource names.
+    fn embed_fonts(&mut self, doc: &Document, page: &PageModel, change: &TextChange) -> Result<FontNames> {
         let mut needed: HashMap<FaceId, Vec<(u32, char)>> = HashMap::new();
         for run in &change.runs {
             if let RunFont::System(face) = run.font {
                 needed.entry(face).or_default().extend(run.glyphs.iter().map(|g| (g.code, g.c)));
             }
         }
-        let mut names: HashMap<FaceId, Vec<u8>> = HashMap::new();
+        let mut names = HashMap::new();
         for (face, glyphs) in needed {
             let font = self.fonts.embed(doc, face, &glyphs)?;
-            let resources = scope_resources_for_writing(doc, page, scope)?;
+            let resources = scope_resources_for_writing(doc, page, change.scope)?;
             names.insert(face, add_resource(doc, &resources, "Font", "KkF", &font)?.into_bytes());
         }
-        let font_name = |font: &RunFont| match font {
-            RunFont::Page(_, name) => name.as_bytes().to_vec(),
-            RunFont::System(face) => names[face].clone(),
-        };
+        Ok(FontNames(names))
+    }
+
+    /// The new text of a change that has just been applied, drawn without the rest of the page.
+    pub fn text_alone(
+        &mut self,
+        doc: &Document,
+        page: &PageModel,
+        change: &TextChange,
+        to_view: &Matrix,
+    ) -> Result<DisplayList> {
+        let names = self.embed_fonts(doc, page, change)?;
+        let mut content = Vec::new();
+        write_runs(&mut content, &Matrix::IDENTITY, &change.runs, &names);
+        doc.content_list(&content, &scope_resources(doc, page, change.scope)?, to_view)
+    }
+
+    /// Applies a change of text to a page. Must run inside an undo operation.
+    pub fn apply(&mut self, doc: &Document, index: usize, page: &PageModel, change: &TextChange) -> Result<()> {
+        let scope = change.scope;
+        // Fonts first: their resource names are needed in the content.
+        let names = self.embed_fonts(doc, page, change)?;
 
         let mut removed: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &g in &change.remove {
@@ -297,24 +335,16 @@ impl Editor {
                 && contains(&a.state.clip, &change.bounds)
                 && a.state.size * a.state.horizontal_scale != 0.0
         });
-        let write_runs = |out: &mut Vec<u8>, to_user: &Matrix| {
-            out.extend_from_slice(b"BT ");
-            let mut writer = RunWriter::new(out, *to_user, None);
-            for run in &change.runs {
-                writer.run(run, &font_name(&run.font));
-            }
-            out.extend_from_slice(b"ET ");
-        };
         if let Some(at) = change.at.filter(|_| inline) {
             removed.entry(at).or_default();
         } else if let Some((position, ctm)) = anchor.and_then(|a| outside(page, a.block, &change.bounds)) {
             let to_user = ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
             let mut out = b"\nq ".to_vec();
-            write_runs(&mut out, &to_user);
+            write_runs(&mut out, &to_user, &change.runs, &names);
             out.extend_from_slice(b"Q\n");
             edits.push((position..position, out));
         } else if has_text {
-            edits.extend(append_edits(page, scope, write_runs)?);
+            edits.extend(append_edits(page, scope, |out, to_user| write_runs(out, to_user, &change.runs, &names))?);
         }
 
         for (&index, glyphs) in &removed {
@@ -338,7 +368,7 @@ impl Editor {
                 let to_user = state.ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
                 let mut writer = RunWriter::new(&mut out, to_user, Some(state));
                 for run in &change.runs {
-                    writer.run(run, &font_name(&run.font));
+                    writer.run(run, names.of(&run.font));
                 }
                 writer.set_font(state.font_name.as_bytes(), state.size);
                 writer.set_spacing(state.char_space, state.word_space);

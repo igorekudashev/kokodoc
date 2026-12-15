@@ -257,8 +257,13 @@ impl Thumbnails {
         let scale = zoom * ppp;
         // A thumbnail is one picture whatever the page consists of.
         let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
-        let needed = cache.needed(view.session.id(), view.renderer, entry, scale, whole);
-        let is_sharp = needed.iter().all(|(_, missing)| !missing);
+        // While a large drawing is being edited, its thumbnail can wait: it takes longer than all the rest.
+        let waits = entry.like.is_some();
+        let needed = match waits {
+            true => Vec::new(),
+            false => cache.needed(view.session.id(), view.renderer, entry, scale, whole),
+        };
+        let is_sharp = !waits && needed.iter().all(|(_, missing)| !missing);
         if is_sharp {
             cache.is_complete(entry, Spot::Panel);
         }

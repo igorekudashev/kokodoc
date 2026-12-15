@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use koko_mupdf::{Matrix, PageInfo};
+use koko_mupdf::{Matrix, PageInfo, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PageKey(pub u64);
@@ -62,6 +62,15 @@ pub struct PageEntry {
     pub to_view: Matrix,
     /// The size has been read from the file; until then it is a guess.
     pub measured: bool,
+    pub like: Option<Likeness>,
+}
+
+/// A page looks like another one everywhere except in `area` (in view space): most of it does not have to be
+/// drawn again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Likeness {
+    pub key: PageKey,
+    pub area: Rect,
 }
 
 impl PageEntry {
@@ -76,6 +85,7 @@ impl PageEntry {
             rotate: info.rotate,
             to_view: info.to_view,
             measured: true,
+            like: None,
         }
     }
 

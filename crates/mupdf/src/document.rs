@@ -300,8 +300,18 @@ impl Document {
         check(unsafe {
             ffi::kk_page_list(ctx(), self.raw(), index as i32, flags, cookie_ptr(cookie), &mut raw, &mut stats)
         })?;
-        let raw = NonNull::new(raw).ok_or_else(|| Error::new("no display list"))?;
-        Ok(DisplayList { raw, stats })
+        DisplayList::new(raw, stats)
+    }
+
+    /// Interprets operations that are not part of a page. `to_view` leads from their coordinates to view space.
+    pub fn content_list(&self, content: &[u8], resources: &Obj, to_view: &Matrix) -> Result<DisplayList> {
+        let mut raw = null_mut();
+        let mut stats = ListStats::default();
+        let (data, len) = (content.as_ptr(), content.len());
+        check(unsafe {
+            ffi::kk_content_list(ctx(), self.raw(), data, len, resources.raw(), to_view, &mut raw, &mut stats)
+        })?;
+        DisplayList::new(raw, stats)
     }
 
     pub fn page_text(&self, index: usize, cookie: Option<&Cookie>) -> Result<PageText> {
@@ -644,21 +654,36 @@ pub fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: i32) -> Result<
 
 /// A page turned into drawing commands; independent of the document it came from.
 pub struct DisplayList {
-    raw: NonNull<ffi::fz_display_list>,
+    /// Drawn one above the other.
+    layers: Vec<Arc<Layer>>,
     stats: ListStats,
 }
 
-// The list is never modified after creation and its reference counter is protected by MuPDF's locks.
-unsafe impl Send for DisplayList {}
-unsafe impl Sync for DisplayList {}
+struct Layer(NonNull<ffi::fz_display_list>);
 
-impl Drop for DisplayList {
+// A list is never modified after creation.
+unsafe impl Send for Layer {}
+unsafe impl Sync for Layer {}
+
+impl Drop for Layer {
     fn drop(&mut self) {
-        unsafe { ffi::kk_drop_list(ctx(), self.raw.as_ptr()) }
+        unsafe { ffi::kk_drop_list(ctx(), self.0.as_ptr()) }
     }
 }
 
 impl DisplayList {
+    fn new(raw: *mut ffi::fz_display_list, stats: ListStats) -> Result<Self> {
+        let raw = NonNull::new(raw).ok_or_else(|| Error::new("no display list"))?;
+        Ok(Self { layers: vec![Arc::new(Layer(raw))], stats })
+    }
+
+    /// The same page with something more above it.
+    pub fn covered_by(&self, above: &DisplayList) -> DisplayList {
+        let layers = self.layers.iter().chain(&above.layers).cloned().collect();
+        // The memory of the page itself is counted there already.
+        Self { layers, stats: ListStats { memory: above.stats.memory, ..self.stats } }
+    }
+
     pub fn stats(&self) -> &ListStats {
         &self.stats
     }
@@ -679,10 +704,12 @@ impl DisplayList {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        let layers: Vec<_> = self.layers.iter().map(|l| l.0.as_ptr()).collect();
         check(unsafe {
             ffi::kk_render(
                 ctx(),
-                self.raw.as_ptr(),
+                layers.as_ptr(),
+                layers.len() as i32,
                 matrix,
                 x,
                 y,

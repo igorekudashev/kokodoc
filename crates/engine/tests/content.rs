@@ -197,6 +197,58 @@ fn an_abandoned_text_leaves_no_trace() {
     assert_eq!(texts(&doc, 0), [PARAGRAPH.join(" ")]);
 }
 
+/// A large drawing is not interpreted again for every letter. What is shown while somebody is typing has to look
+/// like the page that is there in the end.
+#[test]
+fn large_drawings_show_letters_at_once() {
+    let path = temp("content-drawing.pdf");
+    let mut content = String::from("0.6 G 0.3 w\n");
+    for n in 0..16_000 {
+        let (x, y) = ((n % 160) as f32 * 3.7, (n / 160) as f32 * 8.3);
+        content += &format!("{x} {y} m {} {} l S\n", x + 3.0, y + 6.0);
+    }
+    content += "0 g BT /F1 12 Tf 1 0 0 1 72 500 Tm (A label) Tj 0 -14 Td (of the drawing) Tj ET";
+    save(&build(&[([595.0, 842.0], content)]), &path, None);
+    let doc = Opened::file(&path);
+    let before = doc.draw_scaled(0, 1.0);
+    let (key, objects) = objects(&doc, 0, Grouping::Lines);
+    let first = objects.texts.iter().position(|t| t.chars.iter().collect::<String>() == "A label").unwrap();
+    let entry = |doc: &Opened| doc.session.status().pages.entries[0];
+    let differ = |a: &[u8], b: &[u8]| {
+        let pixels = a.chunks(4).zip(b.chunks(4)).enumerate().filter(|(_, (a, b))| a != b);
+        pixels.map(|(i, _)| Point::new((i % 595) as f32 + 0.5, (i / 595) as f32 + 0.5)).collect::<Vec<_>>()
+    };
+
+    let existing = TextTarget::Existing { key, grouping: Grouping::Lines, index: first };
+    let new = TextTarget::New { at: Point::new(300.0, 200.0) };
+    for (target, like, text) in [(existing, Some(0), unchanged(&objects.texts[first])), (new, None, Vec::new())] {
+        let mut last = Vec::new();
+        for (number, word) in ["x", " in red", " Ж"].into_iter().enumerate() {
+            let shape = if like.is_some() { objects.texts[first].shape } else { shape() };
+            let mut chars = [text.clone(), typed(word, like)].concat();
+            for c in chars.iter_mut().filter(|c| c.keep.is_none()) {
+                (c.color, c.face, c.size) = (Some([200, 0, 0]), Some(arial()), Some(20.0));
+            }
+            let edit = TextEdit { page: entry(&doc).id, target: target.clone(), chars, shape };
+            doc.session.draft_text(edit, number as u64 + 1);
+            wait_draft(&doc, number as u64 + 1);
+            let like = entry(&doc).like.expect("the drawing stays as it is");
+            assert_eq!(like.key, key);
+            last = doc.draw_scaled(0, 1.0);
+            let changed = differ(&before, &last);
+            assert!(changed.len() > 20 && changed.iter().all(|p| like.area.contains(*p)), "{word}: {:?}", like.area);
+        }
+        doc.session.finish_draft(true);
+        doc.settle();
+        assert!(entry(&doc).like.is_none() && entry(&doc).key != key);
+        let real = doc.draw_scaled(0, 1.0);
+        assert!(differ(&last, &real).is_empty(), "the page looks different in the end");
+        doc.session.undo();
+        doc.settle();
+        assert_eq!(entry(&doc).key, key);
+    }
+}
+
 fn picture(name: &str) -> PictureSource {
     PictureSource::File(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name))
 }

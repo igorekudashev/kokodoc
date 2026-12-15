@@ -2,9 +2,11 @@
 
 use std::ops::Range;
 
-use koko_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
+use koko_mupdf::{DisplayList, Document, Error, Matrix, Obj, Rect, Result};
 
-use super::edit::{Editor, add_resource, append_edits, contains, matrix, outside, scope_resources_for_writing};
+use super::edit::{
+    Editor, add_resource, append_edits, contains, matrix, outside, scope_resources, scope_resources_for_writing,
+};
 use super::model::*;
 
 const UNIT: Rect = Rect::new(0.0, 0.0, 1.0, 1.0);
@@ -68,6 +70,20 @@ impl Editor {
         let edits = self.redrawn(page, image, place, format!("/{name} Do").as_bytes())?;
         self.write_scope(doc, index, page, image.scope, edits)?;
         forget_picture(doc, page, number)
+    }
+
+    /// A picture at another place, drawn without the rest of the page.
+    pub fn picture_alone(
+        &self,
+        doc: &Document,
+        page: &PageModel,
+        number: usize,
+        place: &Matrix,
+        to_view: &Matrix,
+    ) -> Result<DisplayList> {
+        let image = &page.images[number];
+        let draw = &page.scopes[image.scope].data[image.range.clone()];
+        doc.content_list(&drawn_with(place, draw), &scope_resources(doc, page, image.scope)?, to_view)
     }
 
     pub fn remove_picture(&mut self, doc: &Document, index: usize, page: &PageModel, number: usize) -> Result<()> {
