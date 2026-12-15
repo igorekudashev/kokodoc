@@ -29,6 +29,84 @@ fn repeated_saves_only_append() {
     }
 }
 
+/// The editor and the history know objects by their numbers, so a number that was given to an object once is never
+/// given to another one, not even after the object was taken back and the document saved.
+#[test]
+fn numbers_are_used_once() {
+    for use_object_streams in [false, true] {
+        let path = temp(if use_object_streams { "numbers-objstm.pdf" } else { "numbers.pdf" });
+        sample().save_full(&path, &SaveOptions { use_object_streams, ..full_save() }, None).unwrap();
+        let doc = Document::open(&path).unwrap();
+        doc.enable_journal().unwrap();
+        let add = |count: i64| {
+            let mut last = 0;
+            doc.operation("add", |d| {
+                for n in 0..count {
+                    let object = d.add_object(&d.new_int(n)?)?;
+                    d.page_object(0)?.set("Extra", &object)?;
+                    last = object.number().unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+            last
+        };
+        let undone = add(5);
+        doc.undo().unwrap();
+        doc.operation("rotate", |d| d.page_object(0)?.set("Rotate", &d.new_int(90)?)).unwrap();
+        doc.save_changes(&path, None).unwrap();
+        let new = add(1);
+        assert!(new > undone, "{new} was used before, up to {undone}");
+
+        // In the file the table ends with the last object.
+        doc.undo().unwrap();
+        doc.operation("turn back", |d| d.page_object(0)?.set("Rotate", &d.new_int(0)?)).unwrap();
+        doc.save_changes(&path, None).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let text = String::from_utf8_lossy(&data);
+        let size = text.rsplit("/Size ").next().unwrap().split(|c: char| !c.is_ascii_digit()).next().unwrap();
+        assert!(size.parse::<i32>().unwrap() <= undone, "the table has {size} entries");
+        assert_eq!(Document::open(&path).unwrap().page_count().unwrap(), 1);
+    }
+}
+
+/// Something that was tried and taken back leaves the history as it was, including steps that can be redone.
+#[test]
+fn taken_back_operations_keep_the_history() {
+    let doc = sample();
+    doc.enable_journal().unwrap();
+    let rotate = |angle: i64| doc.page_object(0).unwrap().set("Rotate", &doc.new_int(angle).unwrap()).unwrap();
+    for angle in [90, 180] {
+        let operation = doc.begin_operation("rotate").unwrap();
+        rotate(angle);
+        add_page(&doc);
+        operation.leave_open();
+        doc.end_operation().unwrap();
+    }
+    for undone in 1..=2 {
+        doc.undo().unwrap();
+        let operation = doc.begin_operation("a try").unwrap();
+        rotate(270);
+        (0..5).for_each(|_| add_page(&doc));
+        drop(operation);
+        assert_eq!(doc.undo_state().unwrap(), (2 - undone, 2));
+    }
+    doc.redo().unwrap();
+    doc.redo().unwrap();
+    assert_eq!((doc.page_info(0).unwrap().rotate, doc.page_count().unwrap()), (180, 3));
+
+    // A step that is complete takes the place of the undone ones.
+    doc.undo().unwrap();
+    let operation = doc.begin_operation("another").unwrap();
+    rotate(270);
+    operation.leave_open();
+    doc.end_operation().unwrap();
+    assert_eq!(doc.undo_state().unwrap(), (2, 2));
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_eq!((doc.page_info(0).unwrap().rotate, doc.undo_state().unwrap()), (0, (0, 2)));
+}
+
 /// Changing a part of a copy must not reach the original, not even when the change is taken back.
 #[test]
 fn copies_share_nothing() {
@@ -95,6 +173,47 @@ fn undo_works_across_saves() {
         save();
         assert_eq!(on_disk(), 180);
         assert_eq!(doc.undo_state().unwrap(), (2, 2), "saving adds no history steps");
+    }
+}
+
+/// Objects that are on disk already are left out when saving again. That must not bring back their old versions
+/// in memory.
+#[test]
+fn saved_changes_stay_visible() {
+    for use_object_streams in [false, true] {
+        let path = temp(if use_object_streams { "visible-objstm.pdf" } else { "visible.pdf" });
+        sample().save_full(&path, &SaveOptions { use_object_streams, ..full_save() }, None).unwrap();
+        let doc = Document::open(&path).unwrap();
+        doc.enable_journal().unwrap();
+        doc.operation("change", |d| {
+            add_page(d);
+            d.page_object(0)?.set("Rotate", &d.new_int(90)?)
+        })
+        .unwrap();
+        doc.save_changes(&path, None).unwrap();
+        let state = |d: &Document| {
+            let pages = (0..d.page_count().unwrap()).map(|i| d.page_info(i).unwrap().rotate);
+            let kids = d.trailer().unwrap().get("Root").unwrap().get("Pages").unwrap().get("Kids").unwrap();
+            (pages.collect::<Vec<_>>(), kids.len())
+        };
+        let expected = (vec![90, 0], 2);
+        for round in 0..3 {
+            doc.operation("something else", |d| {
+                d.page_object(1)?.set("Round", &d.add_object(&d.new_int(round)?)?) // a new object every time
+            })
+            .unwrap();
+            doc.changes(&temp("visible.tmp"), None).unwrap();
+            assert_eq!(state(&doc), expected, "after a copy, round {round}");
+            doc.save_changes(&path, None).unwrap();
+            assert_eq!(state(&doc), expected, "after saving, round {round}");
+        }
+        doc.operation("add page", |d| {
+            add_page(d);
+            Ok(())
+        })
+        .unwrap();
+        doc.save_changes(&path, None).unwrap();
+        assert_eq!(state(&Document::open(&path).unwrap()), (vec![90, 0, 0], 3));
     }
 }
 

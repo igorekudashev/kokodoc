@@ -4,6 +4,8 @@
 //! reading the page again. Most are taken back; some stay, or are undone and redone, so that later changes
 //! build on them.
 
+mod shared;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -12,21 +14,7 @@ use koko_engine::content::{
 };
 use koko_mupdf::sysfont::system_fonts;
 use koko_mupdf::{Document, LIST_ANNOTS, Matrix, Point};
-
-/// Small pseudo-random generator (xorshift), so that every run can be repeated.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self, below: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % below.max(1) as u64) as usize
-    }
-    fn real(&mut self, from: f32, to: f32) -> f32 {
-        from + (to - from) * self.next(10_000) as f32 / 10_000.0
-    }
-}
+use shared::Random;
 
 fn letters(text: impl IntoIterator<Item = char>) -> String {
     let skip = |c: &char| {

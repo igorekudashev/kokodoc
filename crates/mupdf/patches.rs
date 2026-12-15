@@ -132,6 +132,19 @@ static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
                  \t\tfor (frag = entry->head; frag; frag = frag->next)\n\
                  \t\t\tpdf_purge_object_from_store(ctx, doc, frag->obj_num);\n\t}\n\n\t/* And discard entry. */\n",
             ),
+            // Steps that were undone can be redone until another one is complete. MuPDF dropped them as soon as an
+            // operation changed something, even if this operation was taken back then.
+            Replace(
+                1,
+                "\t\tdiscard_journal_entries(ctx, doc->journal->current ? &doc->journal->current->next : &doc->journal->head);\n",
+                "\t\t/* koko: not before the operation is complete. */\n",
+            ),
+            Replace(
+                1,
+                "\tentry = doc->journal->pending;\n\tassert(entry);\n",
+                "\tentry = doc->journal->pending;\n\tassert(entry);\n\tif (entry && entry->head)\n\
+                 \t\tdiscard_journal_entries(ctx, doc->journal->current ? &doc->journal->current->next : &doc->journal->head);\n",
+            ),
             Between(
                 "static void resolve_undo(",
                 "/* Call this to end an operation. */",
@@ -184,6 +197,16 @@ static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
                 "\t\tif (kk_seen(entry, parent))\n\t\t\tentry = NULL;\n",
             ),
         ],
+    },
+    // MuPDF draws an arrow with the word "SIGN" on signature fields that are still empty, on paper, too, and even
+    // if the file says how the field should look. Pages are shown as they are.
+    Patch {
+        file: "source/pdf/pdf-appearance.c",
+        edits: &[Replace(
+            1,
+            "\t\t\t\tif (pdf_signature_is_signed(ctx, annot->page->doc, annot->obj))\n",
+            "\t\t\t\t/* koko: the same for empty ones. */\n",
+        )],
     },
     //
     // One global lock was taken for every malloc, free and reference count, so twelve threads drew a

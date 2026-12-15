@@ -27,8 +27,9 @@ pub struct FontBook {
 
 /// An installed font that was embedded during this session.
 struct Embedded {
-    /// Object number of the composite font.
+    /// Object number of the composite font, and its name.
     object: i32,
+    name: String,
     /// Character of every glyph ever used; may know more glyphs than the document has after an undo.
     chars: HashMap<u32, char>,
 }
@@ -118,7 +119,10 @@ impl FontBook {
         let file = self.file(face).ok_or_else(|| Error::new("cannot read the font file"))?;
         // An undone edit may have taken the font with it.
         let existing = match self.embedded.get(&face) {
-            Some(e) => Some(doc.object(e.object)?).filter(|f| f.get("DescendantFonts").is_some()),
+            Some(e) => {
+                let is_ours = |f: &Obj| f.get("BaseFont").and_then(|n| n.as_name()).is_some_and(|n| n == e.name);
+                Some(doc.object(e.object)?).filter(|f| f.get("DescendantFonts").is_some() && is_ours(f))
+            }
             None => None,
         };
         let font = match existing {
@@ -126,7 +130,9 @@ impl FontBook {
             None => {
                 let font = new_font(doc, &system_fonts().faces()[face], &file)?;
                 let object = font.number().unwrap_or(0);
-                self.embedded.entry(face).or_insert_with(|| Embedded { object, chars: HashMap::new() }).object = object;
+                let name = font.get("BaseFont").and_then(|n| n.as_name()).unwrap_or_default();
+                let chars = self.embedded.remove(&face).map(|e| e.chars).unwrap_or_default();
+                self.embedded.insert(face, Embedded { object, name, chars });
                 font
             }
         };

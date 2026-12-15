@@ -310,7 +310,8 @@ impl Actor {
     pub(crate) fn finish_draft(&mut self, keep: bool) {
         let Some(draft) = self.draft.take() else { return };
         *self.shared.draft.lock() = None;
-        if draft.applied && keep && self.doc.end_operation().is_ok() {
+        let is_kept = draft.applied && keep && self.doc.end_operation().is_ok();
+        if is_kept && self.doc.undo_state().is_ok_and(|(position, _)| position > self.steps_done()) {
             let action = match draft.subject {
                 Subject::Text(TextTarget::New { .. }, _) => Action::AddText,
                 Subject::Text(TextTarget::Existing { .. }, _) => Action::EditText,
@@ -318,7 +319,7 @@ impl Actor {
             };
             self.remember(action, vec![(draft.index, draft.before)]);
         } else {
-            if draft.applied {
+            if draft.applied && !is_kept {
                 let _ = self.doc.abandon_operation();
             }
             self.pages.entries[draft.index] = draft.before;

@@ -306,21 +306,53 @@ static int count_candidates(pdf_document *doc, const kk_disk_state *disk, int le
 	return n;
 }
 
+/* The complete object table while a shorter copy takes its place. */
+typedef struct
+{
+	pdf_xref_entry *table;
+	int len;
+	int used; /* length of the copy */
+} kk_full_table;
+
 /*
  * Objects that were made and taken back again leave empty places at the end of the object table. They must not
- * count: the size that goes into the file is one more than the number of the last object.
+ * count: the size that goes into the file is one more than the number of the last object. But they have to
+ * come back after writing: numbers are never used a second time, because the history and the editor know
+ * objects by their numbers.
  */
-static void trim_table(pdf_document *doc, const kk_disk_state *disk)
+static void trim_table(fz_context *ctx, pdf_document *doc, const kk_disk_state *disk, kk_full_table *full)
 {
 	pdf_xref *top = &doc->xref_sections[0];
-	int i, len = disk->table;
+	int i, used, len = disk->table;
+	pdf_xref_entry *copy;
 	if (doc->num_incremental_sections != 1 || !top->subsec || top->subsec->next || top->subsec->start)
 		return;
 	for (i = 1; i < doc->num_xref_sections; i++)
 		len = fz_maxi(len, doc->xref_sections[i].num_objects);
-	while (top->num_objects > len && top->subsec->table[top->num_objects - 1].type == 0)
-		top->num_objects--;
-	top->subsec->len = top->num_objects;
+	for (used = top->num_objects; used > len && top->subsec->table[used - 1].type == 0; used--)
+		;
+	if (used == top->num_objects)
+		return;
+	copy = fz_malloc_array(ctx, fz_maxi(used, 1), pdf_xref_entry);
+	memcpy(copy, top->subsec->table, used * sizeof *copy);
+	full->table = top->subsec->table;
+	full->len = top->num_objects;
+	full->used = used;
+	top->subsec->table = copy;
+	top->subsec->len = top->num_objects = used;
+}
+
+/* Everything behind `used` has to be empty in the copy. */
+static void restore_table(fz_context *ctx, pdf_document *doc, kk_full_table *full)
+{
+	pdf_xref *top = &doc->xref_sections[0];
+	if (!full->table)
+		return;
+	memcpy(full->table, top->subsec->table, full->used * sizeof *full->table);
+	fz_free(ctx, top->subsec->table);
+	top->subsec->table = full->table;
+	top->subsec->len = top->num_objects = full->len;
+	full->table = NULL;
 }
 
 /*
@@ -337,6 +369,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 	int64_t old_startxref = doc->startxref;
 	int sections = doc->num_incremental_sections;
 	int old_len = 0;
+	kk_full_table full = { NULL, 0, 0 };
 	kk_change *changes = NULL;
 	kk_saved_object *list = NULL;
 	int count = 0, writing = 0, i, n;
@@ -346,6 +379,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 	fz_var(count);
 	fz_var(writing);
 	fz_var(old_len);
+	fz_var(full);
 	fz_var(list);
 
 	fz_try(ctx)
@@ -356,7 +390,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 		/* Nothing below may be recorded in the undo history. */
 		doc->journal = NULL;
 
-		trim_table(doc, disk);
+		trim_table(ctx, doc, disk, &full);
 		old_len = pdf_xref_len(ctx, doc);
 		n = count_candidates(doc, disk, old_len);
 		changes = kk_malloc(ctx, n * sizeof *changes);
@@ -420,10 +454,15 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 				blank_entry(ctx, doc, changes[i].num);
 			else if (changes[i].type)
 				doc->xref_sections[0].subsec->table[changes[i].num].type = changes[i].type;
+			/* MuPDF remembers in which section it has found an object. While the entry was hidden, that was
+			 * an older one, and from then on it would see the old version of the object. */
+			doc->xref_index[changes[i].num] = 0;
 		}
+		pdf_drop_page_tree_internal(ctx, doc);
 		if (old_len > 0)
 			for (i = old_len; i < doc->xref_sections[0].num_objects; i++)
 				blank_entry(ctx, doc, i); /* the cross-reference stream itself */
+		restore_table(ctx, doc, &full);
 		doc->journal = journal;
 		doc->disallow_new_increments = 0;
 		doc->xref_base = 0;

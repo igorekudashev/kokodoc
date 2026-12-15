@@ -502,6 +502,11 @@ impl Actor {
         self.position += 1;
     }
 
+    /// How many steps can be undone.
+    pub(crate) fn steps_done(&self) -> usize {
+        self.position
+    }
+
     /// Adds a finished operation to the history. `old`: how the changed pages looked before.
     pub(crate) fn remember(&mut self, action: Action, old: Vec<(usize, PageEntry)>) {
         self.add_step(Step { action, pages: OldPages::Some(old) });
