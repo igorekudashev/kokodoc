@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "kk.h"
+#include "kk_pages.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -181,12 +182,27 @@ void kk_shrink_store(fz_context *ctx, unsigned int percent)
 
 #define KK_FILE_BUFFER 65536
 
-/* A file, optionally continued by bytes that exist only in memory (unsaved changes of a document). */
+/* Attached files start here: far behind the end of any real file. */
+#define KK_ATTACHED ((int64_t)1 << 44)
+
+/* Part of the byte range a document reads from. */
 typedef struct
 {
-	HANDLE file;
-	int64_t file_len; /* bytes taken from the file; the tail follows */
-	fz_buffer *tail;
+	HANDLE file; /* INVALID_HANDLE_VALUE for a part in memory */
+	fz_buffer *memory;
+	int64_t start, len;
+} kk_segment;
+
+/*
+ * What MuPDF sees as one file can consist of several parts: the file itself, unsaved changes right behind
+ * it, and other PDF files whose pages were inserted. The contents of inserted files stay where they are
+ * until the document is saved, so joining files of many gigabytes takes neither time nor memory.
+ */
+typedef struct
+{
+	kk_segment *segments;
+	int count;
+	int64_t end; /* of the file and the changes, without attached files */
 	int64_t offset; /* position right after the current window */
 	unsigned char *window; /* start of the data between which rp and wp move */
 	unsigned char buffer[KK_FILE_BUFFER];
@@ -196,35 +212,39 @@ static int kk_file_next(fz_context *ctx, fz_stream *stm, size_t max)
 {
 	kk_file *f = stm->state;
 	size_t got = 0;
+	int i;
 
 	(void)max;
-	if (f->offset < f->file_len)
+	for (i = 0; i < f->count; i++)
 	{
-		int64_t left = f->file_len - f->offset;
-		OVERLAPPED at = { 0 };
-		DWORD read = 0;
-		at.Offset = (DWORD)(f->offset & 0xffffffff);
-		at.OffsetHigh = (DWORD)(f->offset >> 32);
-		if (!ReadFile(f->file, f->buffer, left < KK_FILE_BUFFER ? (DWORD)left : KK_FILE_BUFFER, &read, &at))
+		kk_segment *s = &f->segments[i];
+		int64_t at = f->offset - s->start;
+		if (at < 0 || at >= s->len)
+			continue;
+		if (s->memory)
 		{
-			DWORD code = GetLastError();
-			if (code != ERROR_HANDLE_EOF)
-				fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot read file (Windows error %lu)", code);
-			read = 0;
+			unsigned char *data;
+			fz_buffer_storage(ctx, s->memory, &data);
+			f->window = data + at;
+			got = (size_t)(s->len - at);
 		}
-		f->window = f->buffer;
-		got = read;
-	}
-	else if (f->tail)
-	{
-		unsigned char *data;
-		int64_t len = (int64_t)fz_buffer_storage(ctx, f->tail, &data);
-		int64_t start = f->offset - f->file_len;
-		if (start < len)
+		else
 		{
-			f->window = data + start;
-			got = (size_t)(len - start);
+			OVERLAPPED where = { 0 };
+			DWORD read = 0;
+			where.Offset = (DWORD)(at & 0xffffffff);
+			where.OffsetHigh = (DWORD)(at >> 32);
+			if (!ReadFile(s->file, f->buffer, s->len - at < KK_FILE_BUFFER ? (DWORD)(s->len - at) : KK_FILE_BUFFER, &read, &where))
+			{
+				DWORD code = GetLastError();
+				if (code != ERROR_HANDLE_EOF)
+					fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot read file (Windows error %lu)", code);
+				read = 0;
+			}
+			f->window = f->buffer;
+			got = read;
 		}
+		break;
 	}
 	f->offset += got;
 	stm->rp = f->window;
@@ -236,8 +256,9 @@ static int kk_file_next(fz_context *ctx, fz_stream *stm, size_t max)
 static void kk_file_seek(fz_context *ctx, fz_stream *stm, int64_t offset, int whence)
 {
 	kk_file *f = stm->state;
+	(void)ctx;
 	if (whence == SEEK_END)
-		offset += f->file_len + (f->tail ? (int64_t)fz_buffer_storage(ctx, f->tail, NULL) : 0);
+		offset += f->end;
 	else if (whence == SEEK_CUR)
 		offset += stm->pos - (stm->wp - stm->rp);
 	if (offset < 0)
@@ -259,60 +280,223 @@ static void kk_file_seek(fz_context *ctx, fz_stream *stm, int64_t offset, int wh
 static void kk_file_drop(fz_context *ctx, void *state)
 {
 	kk_file *f = state;
-	CloseHandle(f->file);
-	fz_drop_buffer(ctx, f->tail);
+	int i;
+	for (i = 0; i < f->count; i++)
+	{
+		if (f->segments[i].file != INVALID_HANDLE_VALUE)
+			CloseHandle(f->segments[i].file);
+		fz_drop_buffer(ctx, f->segments[i].memory);
+	}
+	free(f->segments);
 	fz_free(ctx, f);
 }
 
 /* Full sharing: the same file is appended to on save and replaced on "save as". */
-static fz_stream *kk_open_file_stream(fz_context *ctx, const wchar_t *path, int64_t file_len, fz_buffer *tail)
+#define KK_SHARE_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+
+/* Adds a part at `start`. Takes a file (up to `limit` bytes, or all of it if negative) or a buffer. */
+static void kk_add_segment(fz_context *ctx, kk_file *f, const wchar_t *path, DWORD share, int64_t limit, fz_buffer *memory, int64_t start)
 {
-	LARGE_INTEGER size;
-	kk_file *f;
-	fz_stream *stm;
-	HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-	if (file == INVALID_HANDLE_VALUE)
-		fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot open file (Windows error %lu)", GetLastError());
-	f = GetFileSizeEx(file, &size) ? fz_malloc_no_throw(ctx, sizeof *f) : NULL;
-	if (!f)
+	kk_segment s = { INVALID_HANDLE_VALUE, NULL, start, 0 };
+	kk_segment *list;
+	if (memory)
+		s.len = (int64_t)fz_buffer_storage(ctx, memory, NULL);
+	else
 	{
-		CloseHandle(file);
-		fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot read file");
+		LARGE_INTEGER size;
+		s.file = CreateFileW(path, GENERIC_READ, share, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+		if (s.file == INVALID_HANDLE_VALUE)
+			fz_throw(ctx, FZ_ERROR_SYSTEM, "cannot open file (Windows error %lu)", GetLastError());
+		if (!GetFileSizeEx(s.file, &size))
+			size.QuadPart = 0;
+		s.len = limit >= 0 && limit < size.QuadPart ? limit : size.QuadPart;
 	}
-	f->file = file;
-	f->file_len = tail && file_len < size.QuadPart ? file_len : size.QuadPart;
-	f->tail = fz_keep_buffer(ctx, tail);
-	f->offset = 0;
-	f->window = f->buffer;
+	list = realloc(f->segments, (f->count + 1) * sizeof *list);
+	if (!list)
+	{
+		if (s.file != INVALID_HANDLE_VALUE)
+			CloseHandle(s.file);
+		fz_throw(ctx, FZ_ERROR_SYSTEM, "out of memory");
+	}
+	s.memory = fz_keep_buffer(ctx, memory);
+	f->segments = list;
+	f->segments[f->count++] = s;
+	if (start < KK_ATTACHED)
+		f->end = start + s.len;
+}
+
+/*
+ * The beginning is a file (its first `file_len` bytes, or all if negative) or the buffer `head`; another
+ * buffer or file can continue it.
+ */
+static fz_stream *kk_open_parts(fz_context *ctx, const wchar_t *path, int64_t file_len, fz_buffer *head, fz_buffer *tail, const wchar_t *tail_path)
+{
+	kk_file *f = fz_malloc_struct(ctx, kk_file);
+	fz_stream *stm;
+	fz_try(ctx)
+	{
+		f->window = f->buffer;
+		kk_add_segment(ctx, f, path, KK_SHARE_ALL, file_len, head, 0);
+		if (tail || tail_path)
+			kk_add_segment(ctx, f, tail_path, KK_SHARE_ALL, -1, tail, f->end);
+	}
+	fz_catch(ctx)
+	{
+		kk_file_drop(ctx, f);
+		fz_rethrow(ctx);
+	}
 	stm = fz_new_stream(ctx, f, kk_file_next, kk_file_drop); /* drops the state when it fails */
 	stm->rp = stm->wp = f->window;
 	stm->seek = kk_file_seek;
 	return stm;
 }
 
-/* ---- documents ---- */
+static kk_file *kk_parts(pdf_document *doc)
+{
+	return doc->file && doc->file->next == kk_file_next ? doc->file->state : NULL;
+}
+
+/* Length of the longest file the document reads from; used by patches.rs. */
+int64_t kk_readable_length(pdf_document *doc)
+{
+	kk_file *f = kk_parts(doc);
+	int64_t longest = doc->file_size;
+	int i;
+	for (i = 0; f && i < f->count; i++)
+		longest = fz_maxi64(longest, f->segments[i].len);
+	return longest;
+}
+
+int64_t kk_own_length(pdf_document *doc)
+{
+	kk_file *f = kk_parts(doc);
+	return f && f->count > 0 && !f->segments[0].memory ? f->segments[0].len : 0;
+}
 
 /*
- * Opens a file. With `tail` the document consists of the first `file_len` bytes of the file followed by
- * `tail`: that is how a second, independent copy of a document with unsaved changes is made.
+ * Makes another file readable through the document. Returns the offset its first byte appears at, or 0 when
+ * this document cannot refer to other files (it is encrypted). With `lock` no other program can change the
+ * file as long as the document needs it.
  */
-int kk_open(fz_context *ctx, const wchar_t *path, int64_t file_len, const uint8_t *tail, size_t tail_len, pdf_document **out)
+int kk_attach_file(fz_context *ctx, pdf_document *doc, const wchar_t *path, int lock, int64_t *base)
+{
+	*base = 0;
+	fz_try(ctx)
+	{
+		kk_file *f = kk_parts(doc);
+		if (f && !doc->crypt)
+		{
+			int64_t start = KK_ATTACHED;
+			int i;
+			for (i = 0; i < f->count; i++)
+				if (f->segments[i].start >= KK_ATTACHED)
+					start = fz_maxi64(start, f->segments[i].start + KK_ATTACHED);
+			kk_add_segment(ctx, f, path, lock ? KK_SHARE_ALL & ~FILE_SHARE_WRITE : KK_SHARE_ALL, -1, NULL, start);
+			*base = start;
+		}
+	}
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
+
+/* Whether contents of other files are still referred to. */
+int kk_has_attached_files(fz_context *ctx, pdf_document *doc)
+{
+	kk_file *f = kk_parts(doc);
+	(void)ctx;
+	return f && f->count > 0 && f->segments[f->count - 1].start >= KK_ATTACHED;
+}
+
+/*
+ * After saving, the contents of inserted pages are part of the document's own file. Reads them from there
+ * from now on and closes the files they came from. `saved` is the same file, opened again.
+ */
+int kk_release_attached_files(fz_context *ctx, pdf_document *doc, pdf_document *saved)
+{
+	fz_try(ctx)
+	{
+		kk_file *f = kk_parts(doc);
+		pdf_xref *top = &doc->xref_sections[0];
+		int num, in_use = 0;
+		if (!f || doc->num_incremental_sections == 0)
+			fz_throw(ctx, FZ_ERROR_ARGUMENT, "nothing is attached");
+		for (num = 1; num < top->num_objects; num++)
+		{
+			pdf_xref_entry *entry = &top->subsec->table[num];
+			pdf_xref_entry *on_disk = NULL;
+			if (entry->stm_ofs < KK_ATTACHED || entry->stm_buf)
+				continue;
+			if (entry->type == 'n' && pdf_object_exists(ctx, saved, num))
+				on_disk = pdf_cache_object(ctx, saved, num);
+			/* Saving may have compressed the contents: then the object in memory does not describe them. */
+			if (on_disk && on_disk->stm_ofs > 0 &&
+				!pdf_objcmp(ctx, pdf_dict_get(ctx, entry->obj, PDF_NAME(Filter)), pdf_dict_get(ctx, on_disk->obj, PDF_NAME(Filter))) &&
+				pdf_dict_get_int64(ctx, entry->obj, PDF_NAME(Length)) == pdf_dict_get_int64(ctx, on_disk->obj, PDF_NAME(Length)))
+				entry->stm_ofs = on_disk->stm_ofs;
+			else
+				in_use = 1;
+		}
+		f->segments[0].len = fz_maxi64(f->segments[0].len, doc->file_size);
+		f->end = f->segments[0].len;
+		while (!in_use && f->count > 1 && f->segments[f->count - 1].start >= KK_ATTACHED)
+			CloseHandle(f->segments[--f->count].file);
+	}
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
+
+/* ---- documents ---- */
+
+/* A document without pages. */
+static fz_buffer *kk_empty_document(fz_context *ctx)
+{
+	static const char objects[] = "%PDF-1.7\n%\xE2\xE3\xCF\xD3\n"
+		"1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n"
+		"2 0 obj\n<</Type/Pages/Count 0/Kids[]>>\nendobj\n";
+	int first = (int)(strstr(objects, "1 0 obj") - objects);
+	int second = (int)(strstr(objects, "2 0 obj") - objects);
+	fz_buffer *buf = fz_new_buffer(ctx, 512);
+	fz_try(ctx)
+	{
+		fz_append_string(ctx, buf, objects);
+		fz_append_printf(ctx, buf, "xref\n0 3\n0000000000 65535 f \n%010d 00000 n \n%010d 00000 n \n", first, second);
+		fz_append_printf(ctx, buf, "trailer\n<</Size 3/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n", (int)strlen(objects));
+	}
+	fz_catch(ctx)
+	{
+		fz_drop_buffer(ctx, buf);
+		fz_rethrow(ctx);
+	}
+	return buf;
+}
+
+/*
+ * Opens a file, or a new document if there is no path. With `tail` or `tail_path` the document consists of
+ * the first `file_len` bytes of the file followed by that memory block or file: so a second, independent
+ * copy of a document with unsaved changes is made.
+ */
+int kk_open(fz_context *ctx, const wchar_t *path, int64_t file_len, const uint8_t *tail, size_t tail_len, const wchar_t *tail_path, pdf_document **out)
 {
 	fz_stream *stm = NULL;
-	fz_buffer *buf = NULL;
+	fz_buffer *head = NULL, *buf = NULL;
 	fz_var(stm);
+	fz_var(head);
 	fz_var(buf);
 	fz_try(ctx)
 	{
+		if (!path)
+			head = kk_empty_document(ctx);
 		if (tail_len)
 			buf = fz_new_buffer_from_copied_data(ctx, tail, tail_len);
-		stm = kk_open_file_stream(ctx, path, file_len, buf);
+		stm = kk_open_parts(ctx, path, file_len, head, buf, tail_path);
 		*out = pdf_open_document_with_stream(ctx, stm);
 	}
 	fz_always(ctx)
 	{
 		fz_drop_stream(ctx, stm);
+		fz_drop_buffer(ctx, head);
 		fz_drop_buffer(ctx, buf);
 	}
 	fz_catch(ctx)
@@ -320,16 +504,17 @@ int kk_open(fz_context *ctx, const wchar_t *path, int64_t file_len, const uint8_
 	return KK_OK;
 }
 
+/* The data is not copied: it has to exist as long as the document. */
 int kk_open_memory(fz_context *ctx, const uint8_t *data, size_t len, pdf_document **out)
 {
-	fz_buffer *buf = NULL;
 	fz_stream *stm = NULL;
-	fz_var(buf);
+	fz_buffer *buf = NULL;
 	fz_var(stm);
+	fz_var(buf);
 	fz_try(ctx)
 	{
-		buf = fz_new_buffer_from_copied_data(ctx, data, len);
-		stm = fz_open_buffer(ctx, buf);
+		buf = fz_new_buffer_from_shared_data(ctx, data, len);
+		stm = kk_open_parts(ctx, NULL, 0, buf, NULL, NULL);
 		*out = pdf_open_document_with_stream(ctx, stm);
 	}
 	fz_always(ctx)
@@ -340,11 +525,6 @@ int kk_open_memory(fz_context *ctx, const uint8_t *data, size_t len, pdf_documen
 	fz_catch(ctx)
 		return kk_fail(ctx);
 	return KK_OK;
-}
-
-int kk_create(fz_context *ctx, pdf_document **out)
-{
-	KK_RUN(ctx, *out = pdf_create_document(ctx));
 }
 
 void kk_drop_document(fz_context *ctx, pdf_document *doc)

@@ -85,7 +85,8 @@ fn unsaved_changes_open_as_an_independent_copy() {
     .unwrap();
 
     let file_len = doc.info().unwrap().file_size;
-    let copy = Document::open_with_changes(&path, file_len, &doc.changes().unwrap()).unwrap();
+    let changes = doc.changes(&temp("copy.tmp"), None).unwrap();
+    let copy = Document::open_with_changes(Some(&path), file_len, &changes).unwrap();
     assert_eq!(copy.page_count().unwrap(), 2);
     let target = temp("copy-full.pdf");
     copy.save_full(&target, &full_save(), None).unwrap();

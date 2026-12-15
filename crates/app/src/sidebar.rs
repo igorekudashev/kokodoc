@@ -1,17 +1,21 @@
 //! The panel on the left: page thumbnails, table of contents, search results.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, FontId, Label, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align2, Color32, FontId, Key, Label, Modifiers, PointerButton, Pos2, Rect, Response, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use koko_engine::pages::PageTable;
+use koko_engine::pages::{PageId, PageTable};
 use koko_engine::pdf::OutlineItem;
 use koko_engine::render::{Renderer, TileId};
 use koko_engine::search::{MAX_HITS, Search};
 use koko_engine::session::{Session, Status};
 
+use crate::commands::UiCommand;
+use crate::messages;
 use crate::scroll::Axis;
 use crate::theme::{self, ACCENT, icon};
 use crate::tiles::TileCache;
@@ -27,132 +31,367 @@ pub enum Panel {
 #[derive(Default)]
 pub struct Thumbnails {
     y: Axis,
-    pub selected: BTreeSet<usize>,
+    /// Chosen pages. If there are none, commands concern the page in the main view.
+    selected: HashSet<PageId>,
     /// Page from which Shift+click selects a range.
-    anchor: usize,
+    anchor: Option<PageId>,
     /// Page that was current in the last frame: the panel follows the main view.
     followed: Option<usize>,
+    /// Chosen pages are being dragged to another place.
+    dragging: bool,
 }
 
 const CELL: f32 = 148.0;
 const PICTURE: egui::Vec2 = vec2(116.0, 150.0);
 const ROW: f32 = PICTURE.y + 34.0;
+const TOP: f32 = 8.0;
+
+/// What the panel needs to know about the rest of the window.
+pub struct PanelView<'a> {
+    pub session: &'a Session,
+    pub status: &'a Status,
+    pub renderer: &'a Renderer,
+    /// The current page of the main view and all pages visible there.
+    pub current: usize,
+    pub visible: Range<usize>,
+    /// The panel was clicked last: keys like Delete belong to it.
+    pub active: bool,
+    /// Files are being dragged over the window at this place.
+    pub files_at: Option<Pos2>,
+}
+
+/// Geometry of the grid for one frame.
+struct Grid {
+    area: Rect,
+    columns: usize,
+    count: usize,
+    cell: f32,
+    offset: f64,
+}
+
+impl Grid {
+    fn row_top(&self, row: usize) -> f32 {
+        self.area.top() + TOP + (row as f64 * f64::from(ROW) - self.offset) as f32
+    }
+
+    fn cell(&self, index: usize) -> Rect {
+        let (row, column) = (index / self.columns, index % self.columns);
+        let min = pos2(self.area.left() + column as f32 * self.cell, self.row_top(row));
+        Rect::from_min_size(min, vec2(self.cell, ROW))
+    }
+
+    fn page_at(&self, at: Pos2) -> Option<usize> {
+        let down = f64::from(at.y - self.area.top() - TOP) + self.offset;
+        let column = ((at.x - self.area.left()) / self.cell) as usize;
+        let index = (down.max(0.0) / f64::from(ROW)) as usize * self.columns + column.min(self.columns - 1);
+        (index < self.count).then_some(index)
+    }
+
+    /// The gap between pages closest to a place: the page behind it and the line that marks it.
+    fn gap_at(&self, at: Pos2) -> (usize, Rect) {
+        let down = ((f64::from(at.y - self.area.top() - TOP) + self.offset) / f64::from(ROW)).max(0.0);
+        if self.columns == 1 {
+            let index = (down.round() as usize).min(self.count);
+            let y = self.row_top(index) - 5.0;
+            return (index, Rect::from_x_y_ranges(self.area.x_range().shrink(10.0), y - 1.5..=y + 1.5));
+        }
+        let row = (down as usize).min(self.count.saturating_sub(1) / self.columns);
+        let column = (((at.x - self.area.left()) / self.cell).round().max(0.0) as usize).min(self.columns);
+        let index = (row * self.columns + column).min(self.count);
+        let x = self.area.left() + (index - row * self.columns) as f32 * self.cell;
+        let x = x.clamp(self.area.left() + 3.0, self.area.right() - 3.0);
+        let top = self.row_top(row);
+        (index, Rect::from_x_y_ranges(x - 1.5..=x + 1.5, top..=top + PICTURE.y))
+    }
+}
 
 impl Thumbnails {
+    /// The pages that commands concern, in the order of the document.
+    pub fn chosen(&self, pages: &PageTable, current: usize) -> Vec<PageId> {
+        let ids = pages.entries.iter().map(|e| e.id);
+        if self.selected.is_empty() {
+            ids.skip(current).take(1).collect()
+        } else {
+            ids.filter(|id| self.selected.contains(id)).collect()
+        }
+    }
+
+    pub fn select(&mut self, pages: impl IntoIterator<Item = PageId>) {
+        self.selected = pages.into_iter().collect();
+        self.anchor = None;
+    }
+
+    /// Takes over a changed list of pages.
+    pub fn update(&mut self, pages: &PageTable) {
+        let known = pages.positions();
+        self.selected.retain(|id| known.contains_key(id));
+        // The same number can mean another page now.
+        self.followed = None;
+    }
+
     /// Returns missing pictures and the page that was clicked.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        session: &Session,
-        status: &Status,
-        renderer: &Renderer,
+        view: &PanelView,
         cache: &mut TileCache,
-        current: usize,
+        commands: &mut Vec<UiCommand>,
     ) -> (Vec<TileId>, Option<usize>) {
+        self.tools(ui, view, commands);
         let area = ui.available_rect_before_wrap();
-        let response = ui.allocate_rect(area, Sense::click());
-        let pages: &Arc<PageTable> = &status.pages;
+        let response = ui.allocate_rect(area, Sense::click_and_drag());
+        let pages: &Arc<PageTable> = &view.status.pages;
         let columns = ((area.width() / CELL).floor() as usize).max(1);
         let rows = pages.len().div_ceil(columns);
-        let height = rows as f64 * f64::from(ROW) + 8.0;
+        let height = rows as f64 * f64::from(ROW) + f64::from(TOP);
         if response.contains_pointer() {
             let delta = ui.input(|i| i.smooth_scroll_delta().y);
             self.y.scroll_by(-f64::from(delta));
         }
-        if self.followed != Some(current) {
-            self.followed = Some(current);
-            let top = (current / columns) as f64 * f64::from(ROW);
-            let (view, size) = (self.y.offset, f64::from(area.height()));
-            if top < view || top + f64::from(ROW) > view + size {
-                // Gliding past thousands of pages would draw them all on the way.
-                let target = (top - size / 2.0 + f64::from(ROW) / 2.0).max(0.0);
-                if (target - view).abs() < 2.0 * size { self.y.glide(target) } else { self.y.jump(target) }
-            }
-        }
+        self.follow(view, columns, area.height());
         self.y.advance(ui, height, area.height());
 
-        let painter = ui.painter_at(area);
-        let ppp = ui.ctx().pixels_per_point();
-        let cell = area.width() / columns as f32;
+        let grid =
+            Grid { area, columns, count: pages.len(), cell: area.width() / columns as f32, offset: self.y.offset };
+        let pointer = response.hover_pos();
+        let hovered = pointer.and_then(|p| grid.page_at(p)).filter(|_| !self.dragging);
+        let mut clicked = None;
+        if response.secondary_clicked()
+            && let Some(page) = hovered
+            && !self.selected.contains(&pages.entries[page].id)
+        {
+            self.select([pages.entries[page].id]);
+            clicked = Some(page);
+        }
+        if response.clicked()
+            && let Some(page) = hovered
+        {
+            self.click(ui, pages, page);
+            clicked = Some(page);
+        }
+
         let first = (self.y.offset / f64::from(ROW)) as usize;
         let last = ((self.y.offset + f64::from(area.height())) / f64::from(ROW)) as usize;
         let mut wanted = Vec::new();
-        let mut clicked = None;
-        let pointer = response.hover_pos();
-        for row in first..(last + 1).min(rows) {
-            for column in 0..columns {
-                let page = row * columns + column;
-                let Some(entry) = pages.entries.get(page) else { break };
-                let top = area.top() + 8.0 + (row as f64 * f64::from(ROW) - self.y.offset) as f32;
-                let frame = Rect::from_min_size(pos2(area.left() + column as f32 * cell, top), vec2(cell, ROW));
-                let box_ = Rect::from_center_size(pos2(frame.center().x, top + PICTURE.y / 2.0), PICTURE);
-                let zoom = (PICTURE.x / entry.width).min(PICTURE.y / entry.height);
-                let size = vec2(entry.width, entry.height) * zoom;
-                let min = box_.center() - size / 2.0;
-                let rect = Rect::from_min_size(pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp), size);
-
-                let is_selected = self.selected.contains(&page);
-                if is_selected {
-                    painter.rect_filled(
-                        frame.shrink2(vec2(4.0, 0.0)).translate(vec2(0.0, -4.0)),
-                        6.0,
-                        ui.visuals().selection.bg_fill,
-                    );
-                } else if pointer.is_some_and(|p| frame.contains(p)) {
-                    painter.rect_filled(
-                        frame.shrink2(vec2(4.0, 0.0)).translate(vec2(0.0, -4.0)),
-                        6.0,
-                        ui.visuals().widgets.hovered.weak_bg_fill,
-                    );
-                }
-                painter.rect_filled(rect, 0.0, Color32::WHITE);
-                let scale = zoom * ppp;
-                cache.paint(&painter.with_clip_rect(rect.intersect(area)), entry, rect, scale);
-                let stroke = if page == current {
-                    Stroke::new(2.0, ACCENT)
-                } else {
-                    ui.visuals().widgets.noninteractive.bg_stroke
-                };
-                painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
-                let color = if page == current { ui.visuals().text_color() } else { theme::weak(ui) };
-                painter.text(
-                    pos2(frame.center().x, top + PICTURE.y + 13.0),
-                    Align2::CENTER_CENTER,
-                    page + 1,
-                    FontId::proportional(12.0),
-                    color,
-                );
-                // A thumbnail is one picture whatever the page consists of.
-                let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
-                let needed = cache.needed(session.id(), renderer, entry, scale, whole);
-                wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
-                if response.clicked() && pointer.is_some_and(|p| frame.contains(p)) {
-                    clicked = Some(page);
-                }
-            }
+        for page in (first * columns..(last + 1) * columns).take_while(|&p| p < pages.len()) {
+            let cell = grid.cell(page);
+            let missing = self.page(ui, view, cache, page, area, cell, hovered == Some(page));
+            wanted.extend(missing);
         }
-        if let Some(page) = clicked {
-            self.click(ui, page);
+        self.drag(ui, &response, &grid, pages, commands);
+        if let Some(at) = view.files_at.filter(|at| area.contains(*at)) {
+            ui.painter_at(area).rect_filled(grid.gap_at(at).1, 1.5, ACCENT);
         }
         let label = self.y.is_dragged().then(|| format!("{}", first * columns + 1));
         self.y.bar(ui, response.id.with("bar"), area, height, true, label);
+        response.context_menu(|ui| self.menu(ui, view, commands));
         (wanted, clicked)
     }
 
-    fn click(&mut self, ui: &Ui, page: usize) {
-        let modifiers = ui.input(|i| i.modifiers);
-        if modifiers.shift {
-            self.selected = (self.anchor.min(page)..=self.anchor.max(page)).collect();
-        } else if modifiers.command {
-            if !self.selected.remove(&page) {
-                self.selected.insert(page);
-            }
-            self.anchor = page;
-        } else {
-            self.selected = BTreeSet::from([page]);
-            self.anchor = page;
+    /// Position in front of which files are inserted when they are dropped at a place.
+    pub fn drop_position(&self, area: Rect, at: Pos2, count: usize) -> Option<usize> {
+        if !area.contains(at) {
+            return None;
         }
-        self.followed = Some(page);
+        let columns = ((area.width() / CELL).floor() as usize).max(1);
+        let grid = Grid { area, columns, count, cell: area.width() / columns as f32, offset: self.y.offset };
+        Some(grid.gap_at(at).0)
+    }
+
+    /// Scrolls along when the main view shows another page.
+    fn follow(&mut self, view: &PanelView, columns: usize, size: f32) {
+        // One chosen page loses its mark as soon as it is out of sight: otherwise a command would hit a page
+        // that the user no longer thinks of. Several pages were chosen on purpose and stay.
+        if self.selected.len() == 1 {
+            let visible = view.status.pages.entries.get(view.visible.clone()).unwrap_or_default();
+            if !visible.iter().any(|e| self.selected.contains(&e.id)) {
+                self.selected.clear();
+            }
+        }
+        if self.followed == Some(view.current) {
+            return;
+        }
+        self.followed = Some(view.current);
+        let top = (view.current / columns) as f64 * f64::from(ROW);
+        let (offset, size) = (self.y.offset, f64::from(size));
+        if top < offset || top + f64::from(ROW) > offset + size {
+            // Gliding past thousands of pages would draw them all on the way.
+            let target = (top - size / 2.0 + f64::from(ROW) / 2.0).max(0.0);
+            if (target - offset).abs() < 2.0 * size { self.y.glide(target) } else { self.y.jump(target) }
+        }
+    }
+
+    /// Draws one page; returns pictures that are missing.
+    #[allow(clippy::too_many_arguments)]
+    fn page(
+        &self,
+        ui: &Ui,
+        view: &PanelView,
+        cache: &mut TileCache,
+        page: usize,
+        area: Rect,
+        cell: Rect,
+        hovered: bool,
+    ) -> Vec<TileId> {
+        let painter = ui.painter_at(cell.intersect(area));
+        let ppp = ui.ctx().pixels_per_point();
+        let entry = &view.status.pages.entries[page];
+        let is_current = page == view.current;
+        let box_ = Rect::from_center_size(pos2(cell.center().x, cell.top() + PICTURE.y / 2.0), PICTURE);
+        let zoom = (PICTURE.x / entry.width).min(PICTURE.y / entry.height);
+        let size = vec2(entry.width, entry.height) * zoom;
+        let min = box_.center() - size / 2.0;
+        let rect = Rect::from_min_size(pos2((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp), size);
+
+        let visuals = ui.visuals();
+        let fill = if self.selected.contains(&entry.id) {
+            visuals.selection.bg_fill.gamma_multiply(if view.active { 1.0 } else { 0.55 })
+        } else if hovered {
+            visuals.widgets.hovered.weak_bg_fill
+        } else {
+            Color32::TRANSPARENT
+        };
+        painter.rect_filled(cell.shrink2(vec2(4.0, 0.0)).translate(vec2(0.0, -4.0)), 6.0, fill);
+        painter.rect_filled(rect, 0.0, Color32::WHITE);
+        let scale = zoom * ppp;
+        cache.paint(&painter.with_clip_rect(rect.intersect(painter.clip_rect())), entry, rect, scale);
+        let stroke = if is_current { Stroke::new(2.0, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
+        painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
+        painter.text(
+            pos2(cell.center().x, cell.top() + PICTURE.y + 13.0),
+            Align2::CENTER_CENTER,
+            page + 1,
+            FontId::proportional(12.0),
+            if is_current { visuals.text_color() } else { theme::weak(ui) },
+        );
+        // A thumbnail is one picture whatever the page consists of.
+        let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
+        let needed = cache.needed(view.session.id(), view.renderer, entry, scale, whole);
+        needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id).collect()
+    }
+
+    fn click(&mut self, ui: &Ui, pages: &PageTable, page: usize) {
+        let modifiers = ui.input(|i| i.modifiers);
+        let id = pages.entries[page].id;
+        if modifiers.shift {
+            let start = self.anchor.and_then(|a| pages.index_of_id(a)).or(self.followed).unwrap_or(page);
+            let range = start.min(page)..=start.max(page);
+            self.selected = pages.entries[range].iter().map(|e| e.id).collect();
+            self.anchor = Some(pages.entries[start.min(pages.len() - 1)].id);
+        } else if modifiers.command {
+            // The page on screen counts as chosen until something is chosen explicitly.
+            if self.selected.is_empty()
+                && let Some(entry) = self.followed.and_then(|i| pages.entries.get(i))
+                && entry.id != id
+            {
+                self.selected.insert(entry.id);
+            }
+            if !self.selected.remove(&id) {
+                self.selected.insert(id);
+            }
+            self.anchor = Some(id);
+        } else {
+            self.select([id]);
+            self.anchor = Some(id);
+        }
+    }
+
+    /// Dragging chosen pages to another place.
+    fn drag(&mut self, ui: &Ui, response: &Response, grid: &Grid, pages: &PageTable, commands: &mut Vec<UiCommand>) {
+        if response.drag_started_by(PointerButton::Primary) {
+            let origin = ui.input(|i| i.pointer.press_origin());
+            if let Some(page) = origin.and_then(|p| grid.page_at(p)) {
+                let id = pages.entries[page].id;
+                if !self.selected.contains(&id) {
+                    self.select([id]);
+                }
+                self.dragging = true;
+            }
+        }
+        if !self.dragging {
+            return;
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.dragging = false;
+            return;
+        }
+        let Some(at) = response.interact_pointer_pos().or(ui.ctx().pointer_latest_pos()) else { return };
+        let (gap, line) = grid.gap_at(at);
+        if !response.dragged_by(PointerButton::Primary) {
+            // Released.
+            self.dragging = false;
+            if grid.area.expand(30.0).contains(at) {
+                commands.push(UiCommand::MovePages(pages.entries.get(gap).map(|e| e.id)));
+            }
+            return;
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        ui.painter_at(grid.area).rect_filled(line, 1.5, ACCENT);
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, response.id.with("dragged")));
+        let text = messages::page_count(self.selected.len());
+        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), Color32::WHITE);
+        let label = Rect::from_min_size(at + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
+        painter.rect_filled(label, 5.0, ACCENT);
+        painter.galley(label.min + vec2(8.0, 4.0), galley, Color32::WHITE);
+        // Near the edges the list moves along.
+        let edge = 48.0;
+        let beyond = (at.y - grid.area.bottom() + edge).max(0.0) - (grid.area.top() + edge - at.y).max(0.0);
+        if beyond != 0.0 {
+            self.y.scroll_by(f64::from(beyond.clamp(-edge, edge)) * 0.35);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Buttons above the pages.
+    fn tools(&self, ui: &mut Ui, view: &PanelView, commands: &mut Vec<UiCommand>) {
+        let enabled = view.status.busy.is_none();
+        let which = self.describe(view);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut button = |symbol: &str, hint: String, command: UiCommand, mirrored: bool| {
+                if theme::icon_button_full(ui, symbol, &hint, enabled, false, 28.0, mirrored).clicked() {
+                    commands.push(command);
+                }
+            };
+            button(icon::ADD, "Вставить страницы из файлов…".into(), UiCommand::InsertFiles, false);
+            button(icon::ROTATE, format!("Повернуть влево: {which}"), UiCommand::RotatePages(-1), true);
+            button(icon::ROTATE, format!("Повернуть вправо: {which}"), UiCommand::RotatePages(1), false);
+            button(icon::EXTRACT, format!("Сохранить в новый файл: {which}"), UiCommand::ExtractPages, false);
+            button(icon::DELETE, format!("Удалить: {which} (Delete)"), UiCommand::DeletePages, false);
+        });
+        ui.add_space(4.0);
+    }
+
+    fn describe(&self, view: &PanelView) -> String {
+        match self.chosen(&view.status.pages, view.current)[..] {
+            [] => String::new(),
+            [page] => format!("страница {}", view.status.pages.index_of_id(page).unwrap_or(view.current) + 1),
+            ref pages => messages::page_count(pages.len()),
+        }
+    }
+
+    fn menu(&self, ui: &mut Ui, view: &PanelView, commands: &mut Vec<UiCommand>) {
+        ui.set_min_width(250.0);
+        let which = self.describe(view);
+        ui.label(RichText::new(which).color(theme::weak(ui)));
+        let enabled = view.status.busy.is_none();
+        let mut item = |ui: &mut Ui, symbol: &str, text: &str, command: UiCommand| {
+            let text = theme::icon_text(ui, symbol, text);
+            if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+                commands.push(command);
+            }
+        };
+        item(ui, icon::ROTATE, "Повернуть вправо", UiCommand::RotatePages(1));
+        item(ui, icon::TURN_OVER, "Перевернуть", UiCommand::RotatePages(2));
+        item(ui, icon::ROTATE_LEFT, "Повернуть влево", UiCommand::RotatePages(-1));
+        ui.separator();
+        item(ui, icon::PAGE, "Вставить после пустую страницу", UiCommand::InsertBlank);
+        item(ui, icon::ADD, "Вставить после страницы из файлов…", UiCommand::InsertFiles);
+        item(ui, icon::EXTRACT, "Сохранить в новый файл…", UiCommand::ExtractPages);
+        ui.separator();
+        item(ui, icon::DELETE, "Удалить", UiCommand::DeletePages);
+        item(ui, icon::SELECT, "Выбрать все страницы", UiCommand::SelectAllPages);
     }
 }
 

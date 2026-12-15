@@ -39,6 +39,22 @@ pub fn add_page(doc: &Document) {
     pages.set("Count", &doc.new_int(kids.len() as i64).unwrap()).unwrap();
 }
 
+/// A document written in PDF syntax: object N is entry N-1 of the list, the first one is the catalog.
+pub fn raw_pdf(objects: &[String]) -> Document {
+    let mut data = b"%PDF-1.7\n".to_vec();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (i, object) in objects.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", data.len());
+        data.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+    }
+    let start = data.len();
+    data.extend(table.bytes());
+    data.extend(format!("trailer\n<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n", objects.len() + 1).bytes());
+    let doc = Document::open_memory(data.into()).unwrap();
+    assert!(!doc.info().unwrap().was_repaired);
+    doc
+}
+
 pub fn temp(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join("koko-mupdf-tests");
     std::fs::create_dir_all(&dir).unwrap();

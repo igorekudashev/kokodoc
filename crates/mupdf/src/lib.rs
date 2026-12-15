@@ -19,8 +19,8 @@ use std::fmt;
 use std::sync::{Mutex, OnceLock};
 
 pub use document::{
-    Char, Cookie, DisplayList, DocInfo, Document, Encryption, LIST_ANNOTS, LIST_WIDGETS, Link, ListStats, OutlineItem,
-    PageInfo, PageText, SaveOptions, SaveProgress, TextLine,
+    Changes, Char, Cookie, DisplayList, DocInfo, Document, Encryption, ImageInfo, LIST_ANNOTS, LIST_WIDGETS, Link,
+    ListStats, OutlineItem, PageInfo, PageText, SaveOptions, SaveProgress, TextLine,
 };
 pub use font::{Font, FontFile, FontFileInfo, FontInfo, Glyph};
 pub use geometry::{Matrix, Point, Quad, Rect};

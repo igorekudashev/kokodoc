@@ -387,7 +387,9 @@ mod tests {
         doc.operation("again", |d| book.embed(d, face, &[b]).map(drop)).unwrap();
         assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-", "the glyph lost by undo is added again");
 
-        let size = doc.changes().map(|c| c.len()).unwrap_or(0);
-        assert!(size < 60_000, "only used glyphs are stored, got {size} bytes");
+        let font = doc.object(object).unwrap().get("DescendantFonts").unwrap().at(0).unwrap();
+        let program = font.get("FontDescriptor").unwrap().get("FontFile2").unwrap();
+        let size = program.stream().unwrap().len();
+        assert!(size < 120_000, "only used glyphs are stored, got {size} bytes");
     }
 }

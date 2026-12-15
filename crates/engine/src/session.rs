@@ -1,63 +1,111 @@
 //! An open document.
 //!
-//! The document itself lives on its own thread. The user interface holds a [`Session`], sends commands and
-//! reads a [`Status`] snapshot; it never waits for the document. Pages without unsaved changes are read
-//! from separate copies of the file (see [`crate::readers`]), so even a long save does not stop scrolling.
+//! The document itself lives on its own thread (see [`crate::actor`]). The user interface holds a
+//! [`Session`], sends commands and reads a [`Status`] snapshot; it never waits for the document. Pages
+//! without unsaved changes are read from separate copies of the file (see [`crate::readers`]), so even a long
+//! operation does not stop scrolling.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Link, OutlineItem, PageText, Result};
+use koko_mupdf::{DocInfo, Document, Error, OutlineItem, PageText, Rect, SaveProgress};
 
-use crate::pages::{PageEntry, PageKey, PageTable};
-use crate::readers::{Readers, Source};
+use crate::actor::Actor;
+use crate::edits::{Edit, Insertion, NewFile};
+use crate::pages::{FileId, PageId, PageKey, PageSource, PageTable};
+use crate::readers::Readers;
 use crate::render::Renderer;
 use crate::search::TextIndex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Phase {
     Opening,
-    /// The file is encrypted. `wrong` is set after an unsuccessful attempt.
+    /// A file is encrypted. `wrong` is set after an unsuccessful attempt.
     NeedsPassword {
+        file: PathBuf,
         wrong: bool,
     },
     Ready,
     Failed(String),
 }
 
+/// What the user asked for; the interface has the words for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    DeletePages,
+    MovePages,
+    RotatePages,
+    InsertPages,
+    Save,
+    SaveAs,
+    Extract,
+}
+
+/// An operation that takes a while.
+#[derive(Clone, Debug)]
+pub struct Busy {
+    pub action: Action,
+    pub progress: Arc<SaveProgress>,
+    /// Approximate number of bytes that will be written; 0 if unknown.
+    pub expected: u64,
+}
+
 /// What the user interface needs to know about a document; cheap to copy.
 #[derive(Clone, Debug)]
 pub struct Status {
     pub phase: Phase,
+    /// The user's file; `None` for a new document.
     pub path: Option<PathBuf>,
     pub info: DocInfo,
     pub pages: Arc<PageTable>,
     pub outline: Arc<Vec<OutlineItem>>,
     /// There is something to save.
     pub modified: bool,
-    /// Titles of the steps that can be undone and redone.
-    pub undo: Option<String>,
-    pub redo: Option<String>,
+    /// The document cannot be saved under its present name: it is new, or the file is damaged.
+    pub needs_name: bool,
+    /// The file carries an electronic signature that changes would make invalid.
+    pub signed: bool,
+    /// The steps that can be undone and redone.
+    pub undo: Option<Action>,
+    pub redo: Option<Action>,
+    pub busy: Option<Busy>,
     /// Grows with every change of `pages`.
     pub revision: u64,
 }
 
 /// Something worth telling the user.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Notice {
-    /// An operation failed: its title and the reason.
-    Failed(String, String),
-    Info(String),
+    Failed(Action, String),
+    Saved(PathBuf),
+    Extracted(PathBuf),
+    /// New pages are in the document: the first one and their number.
+    Inserted(PageId, usize),
+    /// File number `file` of an insertion is encrypted. Nothing was inserted; repeat it with the password.
+    PasswordNeeded {
+        insertion: Insertion,
+        file: usize,
+        wrong: bool,
+    },
+}
+
+/// A link to a place in the document or to an address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageLink {
+    pub rect: Rect,
+    /// Page and distance from its top.
+    pub target: Option<(PageId, f32)>,
+    pub uri: String,
 }
 
 /// Text and links of a page, loaded on demand.
 #[derive(Debug, Default)]
 pub struct PageDetails {
     pub text: PageText,
-    pub links: Vec<Link>,
+    pub links: Vec<PageLink>,
 }
 
 enum Details {
@@ -66,13 +114,22 @@ enum Details {
 }
 
 type Task = Box<dyn FnOnce(&Document, &PageTable) + Send>;
+type PageTask = Box<dyn FnOnce(Option<(&Document, usize)>, &dyn Fn(usize) -> Option<PageId>) + Send>;
 
-enum Command {
+pub(crate) enum Command {
     Password(String),
     /// Build the display list of a page with unsaved changes.
     List(PageKey),
     /// Read something from the main document.
     Read(Task),
+    Edit(Edit),
+    Undo,
+    Redo,
+    Save,
+    SaveAs(PathBuf),
+    Extract(Vec<PageId>, PathBuf),
+    /// A file was written in the background.
+    Written(Action, PathBuf, Result<(), Error>),
     Close,
 }
 
@@ -84,22 +141,26 @@ pub struct Shared {
     status: Mutex<Status>,
     notices: Mutex<Vec<Notice>>,
     details: Mutex<HashMap<PageKey, Details>>,
+    /// Which pages of the document the pages of a file are: links are stored as numbers in their file.
+    pub(crate) origins: Mutex<HashMap<FileId, Arc<Vec<PageId>>>>,
     pub(crate) text_index: Mutex<TextIndex>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Pages whose text is kept in memory.
 const MAX_DETAILS: usize = 64;
+/// Pages read by one task of the document thread, so that other commands can come in between.
+const CHUNK: usize = 8;
 
 impl Shared {
-    /// Index of a page in the file on disk, if it has no unsaved changes.
-    pub fn page_source(&self, key: PageKey) -> Option<u32> {
+    /// Where a page can be read without the document thread.
+    pub fn page_source(&self, key: PageKey) -> Option<PageSource> {
         let pages = self.status.lock().unwrap().pages.clone();
         pages.entries.iter().find(|e| e.key == key)?.source
     }
 
-    pub(crate) fn request_list(&self, page: PageKey) {
-        let _ = self.commands.send(Command::List(page));
+    pub(crate) fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
     }
 
     pub fn status(&self) -> Status {
@@ -117,47 +178,98 @@ impl Shared {
 
     /// Runs a reading task on the document thread.
     pub(crate) fn read_document(&self, task: impl FnOnce(&Document, &PageTable) + Send + 'static) {
-        let _ = self.commands.send(Command::Read(Box::new(task)));
+        self.send(Command::Read(Box::new(task)));
     }
 
-    fn update(&self, f: impl FnOnce(&mut Status)) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut Status)) {
         f(&mut self.status.lock().unwrap());
         (self.wake)();
     }
 
-    fn set_pages(&self, pages: PageTable) {
-        self.update(|s| {
-            s.pages = Arc::new(pages);
-            s.revision += 1;
-        });
-    }
-
-    fn notify(&self, notice: Notice) {
+    pub(crate) fn notify(&self, notice: Notice) {
         self.notices.lock().unwrap().push(notice);
         (self.wake)();
     }
 
-    /// Runs a reading task for a page: on a worker with its own copy of the file, or on the document
-    /// thread when the page has unsaved changes.
-    pub fn read_page(self: &Arc<Self>, page: PageKey, task: impl FnOnce(&Document, usize) + Send + 'static) {
-        match self.page_source(page) {
-            Some(index) => {
-                let shared = self.clone();
-                self.renderer.spawn_background(move || {
-                    let _ = shared.readers.with(|doc| {
-                        task(doc, index as usize);
-                        Ok(())
-                    });
+    /// How many threads can read unchanged pages at the same time.
+    pub(crate) fn reading_threads(&self) -> usize {
+        let file = self.status.lock().unwrap().pages.entries.iter().find_map(|e| e.source).map(|s| s.file);
+        self.renderer.background_threads().min(file.map_or(1, |f| self.readers.limit(f)))
+    }
+
+    /// Reads a page: on a worker with its own copy of the file, or on the document thread when the page has
+    /// unsaved changes. The task gets the document, the index of the page in it, and a function that tells
+    /// which page of the open document another index means; or nothing if the page no longer exists.
+    fn read_page(self: &Arc<Self>, page: PageKey, task: PageTask) {
+        if self.page_source(page).is_none() {
+            return self.read_changed_page(page, task);
+        }
+        let shared = self.clone();
+        self.renderer.spawn_background(move || {
+            let mut task = Some(task);
+            if let Some(source) = shared.page_source(page) {
+                let origin = shared.origins.lock().unwrap().get(&source.file).cloned().unwrap_or_default();
+                shared.readers.with(source.file, |doc| {
+                    if let Some(task) = task.take() {
+                        task(Some((doc, source.index as usize)), &|i| origin.get(i).copied());
+                    }
+                    Ok(())
                 });
             }
-            None => {
-                self.read_document(move |doc, pages| {
-                    if let Some(index) = pages.index_of(page) {
-                        task(doc, index);
-                    }
-                });
+            // The file was closed in the meantime, because the document has been saved.
+            if let Some(task) = task {
+                shared.read_changed_page(page, task);
+            }
+        });
+    }
+
+    fn read_changed_page(&self, page: PageKey, task: PageTask) {
+        self.read_document(move |doc, pages| {
+            let found = pages.index_of(page).map(|index| (doc, index));
+            task(found, &|i| pages.entries.get(i).map(|e| e.id));
+        });
+    }
+
+    /// Calls `work` for pages that other threads can read; every page comes with a number that is passed on.
+    /// Returns the numbers of pages whose file has been closed in the meantime.
+    pub(crate) fn read_sources(
+        &self,
+        pages: &[(usize, PageSource)],
+        mut work: impl FnMut(&Document, usize, usize),
+    ) -> Vec<usize> {
+        let mut left = Vec::new();
+        for group in pages.chunk_by(|a, b| a.1.file == b.1.file) {
+            let read = self.readers.with(group[0].1.file, |doc| {
+                for &(number, source) in group {
+                    work(doc, source.index as usize, number);
+                }
+                Ok(())
+            });
+            if !matches!(read, Some(Ok(()))) {
+                left.extend(group.iter().map(|(number, _)| *number));
             }
         }
+        left
+    }
+
+    /// The same for pages that only the document thread can read. Pages that no longer exist are reported
+    /// without a document.
+    pub(crate) fn read_changed(
+        self: &Arc<Self>,
+        mut pages: Vec<(usize, PageKey)>,
+        work: impl Fn(Option<(&Document, usize)>, usize) + Send + 'static,
+    ) {
+        if pages.is_empty() {
+            return;
+        }
+        let rest = pages.split_off(pages.len().min(CHUNK));
+        let shared = self.clone();
+        self.read_document(move |doc, table| {
+            for (number, key) in pages {
+                work(table.index_of(key).map(|index| (doc, index)), number);
+            }
+            shared.read_changed(rest, work);
+        });
     }
 }
 
@@ -168,44 +280,61 @@ pub struct Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.shared.commands.send(Command::Close);
+        self.shared.send(Command::Close);
         self.shared.renderer.forget_document(self.shared.id);
-        self.shared.readers.set_source(None, 0, 1);
+        self.shared.readers.keep_only(None);
     }
 }
 
 impl Session {
     /// Starts opening a file. `wake` is called whenever the status changes.
     pub fn open(path: &Path, renderer: &Renderer, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start(Some(path.to_owned()), Vec::new(), renderer, wake)
+    }
+
+    /// Starts putting a new document together from PDF files and pictures.
+    pub fn create(files: Vec<PathBuf>, renderer: &Renderer, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start(None, files, renderer, wake)
+    }
+
+    fn start(
+        path: Option<PathBuf>,
+        files: Vec<PathBuf>,
+        renderer: &Renderer,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let (commands, receiver) = channel();
         let shared = Arc::new(Shared {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            readers: Readers::new(),
+            readers: Readers::default(),
             renderer: renderer.clone(),
             commands,
             status: Mutex::new(Status {
                 phase: Phase::Opening,
-                path: Some(path.to_owned()),
+                path: path.clone(),
                 info: DocInfo::default(),
                 pages: Arc::default(),
                 outline: Arc::default(),
                 modified: false,
+                needs_name: path.is_none(),
+                signed: false,
                 undo: None,
                 redo: None,
+                busy: None,
                 revision: 0,
             }),
             notices: Mutex::default(),
             details: Mutex::default(),
+            origins: Mutex::default(),
             text_index: Mutex::default(),
             wake,
         });
         let actor = shared.clone();
-        let path = path.to_owned();
         std::thread::Builder::new()
             .name("document".into())
             .stack_size(16 << 20)
-            .spawn(move || Actor::run(actor, &receiver, &path))
+            .spawn(move || Actor::run(actor, &receiver, path, files))
             .expect("cannot start a thread");
         Self { shared }
     }
@@ -227,7 +356,70 @@ impl Session {
     }
 
     pub fn enter_password(&self, password: &str) {
-        let _ = self.shared.commands.send(Command::Password(password.to_owned()));
+        self.shared.send(Command::Password(password.to_owned()));
+    }
+
+    // ---- changes: each call is one step that can be undone ----
+
+    pub fn delete_pages(&self, pages: Vec<PageId>) {
+        self.shared.send(Command::Edit(Edit::Delete(pages)));
+    }
+
+    /// Moves pages, in their present order, in front of another page or to the end.
+    pub fn move_pages(&self, pages: Vec<PageId>, before: Option<PageId>) {
+        self.shared.send(Command::Edit(Edit::Move { pages, before }));
+    }
+
+    /// Turns pages clockwise.
+    pub fn rotate_pages(&self, pages: Vec<PageId>, quarters: i32) {
+        self.shared.send(Command::Edit(Edit::Rotate { pages, quarters }));
+    }
+
+    /// Inserts an empty page with the size of its neighbour.
+    pub fn insert_blank(&self, before: Option<PageId>) {
+        self.shared.send(Command::Edit(Edit::Blank { before }));
+    }
+
+    /// Inserts all pages of PDF files, and pictures as pages of their own.
+    pub fn insert_files(&self, files: Vec<PathBuf>, before: Option<PageId>) {
+        let files = files.into_iter().map(|path| NewFile { path, password: None }).collect();
+        self.insert(Insertion { files, before });
+    }
+
+    pub fn insert(&self, insertion: Insertion) {
+        self.shared.send(Command::Edit(Edit::Files(insertion)));
+    }
+
+    pub fn undo(&self) {
+        self.shared.send(Command::Undo);
+    }
+
+    pub fn redo(&self) {
+        self.shared.send(Command::Redo);
+    }
+
+    // ---- files ----
+
+    /// Adds the changes to the file. Not possible if [`Status::needs_name`] is set.
+    pub fn save(&self) {
+        self.shared.send(Command::Save);
+    }
+
+    /// Writes a complete new file without remains of earlier versions and continues with it.
+    pub fn save_as(&self, path: &Path) {
+        self.shared.send(Command::SaveAs(path.to_owned()));
+    }
+
+    /// Writes some pages to a file of their own.
+    pub fn extract(&self, pages: Vec<PageId>, path: &Path) {
+        self.shared.send(Command::Extract(pages, path.to_owned()));
+    }
+
+    /// Stops the running save or extraction.
+    pub fn cancel(&self) {
+        if let Some(busy) = self.status().busy {
+            busy.progress.cancel();
+        }
     }
 
     /// Text and links of a page; `None` while they are being loaded.
@@ -245,128 +437,25 @@ impl Session {
         details.insert(page, Details::Loading);
         drop(details);
         let shared = self.shared.clone();
-        self.shared.read_page(page, move |doc, index| {
-            let found = PageDetails {
-                text: doc.page_text(index, None).unwrap_or_default(),
-                links: doc.page_links(index).unwrap_or_default(),
+        let task: PageTask = Box::new(move |found, id_of| {
+            let details = found.map(|(doc, index)| {
+                let links = doc.page_links(index).unwrap_or_default().into_iter().map(|link| PageLink {
+                    rect: link.rect,
+                    target: link.page.and_then(|(page, y)| Some((id_of(page)?, y))),
+                    uri: link.uri,
+                });
+                let text = doc.page_text(index, None).unwrap_or_default();
+                Details::Ready(Arc::new(PageDetails { text, links: links.collect() }))
+            });
+            let mut all = shared.details.lock().unwrap();
+            match details {
+                Some(details) => all.insert(page, details),
+                None => all.remove(&page),
             };
-            shared.details.lock().unwrap().insert(page, Details::Ready(Arc::new(found)));
+            drop(all);
             (shared.wake)();
         });
+        self.shared.read_page(page, task);
         None
-    }
-}
-
-/// The document thread.
-struct Actor {
-    shared: Arc<Shared>,
-    doc: Document,
-    pages: PageTable,
-}
-
-impl Actor {
-    fn run(shared: Arc<Shared>, commands: &Receiver<Command>, path: &Path) {
-        let (doc, password) = match open(&shared, commands, path) {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return,
-            Err(e) => {
-                shared.update(|s| s.phase = Phase::Failed(e.message));
-                return;
-            }
-        };
-        let mut actor = Actor { shared, doc, pages: PageTable::default() };
-        if let Err(e) = actor.start(path, password) {
-            actor.shared.update(|s| s.phase = Phase::Failed(e.message));
-            return;
-        }
-        while let Ok(command) = commands.recv() {
-            match command {
-                Command::Close => break,
-                Command::Password(_) => {}
-                Command::List(page) => {
-                    let list = match actor.pages.index_of(page) {
-                        Some(index) => actor.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None),
-                        None => Err(Error::new("the page no longer exists")),
-                    };
-                    actor.shared.renderer.finish_list(actor.shared.id, page, list);
-                    (actor.shared.wake)();
-                }
-                Command::Read(task) => task(&actor.doc, &actor.pages),
-            }
-        }
-    }
-
-    /// Publishes the page list and starts measuring pages in the background.
-    fn start(&mut self, path: &Path, password: Option<String>) -> Result<()> {
-        let count = self.doc.page_count()?;
-        if count == 0 {
-            return Err(Error::new("the document has no pages"));
-        }
-        self.doc.enable_journal()?;
-        let info = self.doc.info()?;
-        let source = Source { path: path.to_owned(), password };
-        self.shared.readers.set_source(Some(source), info.object_count, self.shared.renderer.threads());
-
-        // The first pages are measured at once; until the rest is done they are assumed to be similar.
-        let first = self.doc.page_infos(0, count.min(FIRST_MEASURED))?;
-        self.pages.entries = (0..count).map(|i| PageEntry::guess(i as u32, &first[0])).collect();
-        for (entry, info) in self.pages.entries.iter_mut().zip(&first) {
-            entry.set_info(info);
-        }
-        self.shared.update(|s| {
-            s.info = info;
-            s.phase = Phase::Ready;
-        });
-        self.shared.set_pages(self.pages.clone());
-        if let Ok(outline) = self.doc.outline() {
-            self.shared.update(|s| s.outline = Arc::new(outline));
-        }
-        self.measure(FIRST_MEASURED.min(count));
-        Ok(())
-    }
-
-    /// Reads the sizes of the remaining pages in chunks, so that a huge document is usable immediately.
-    fn measure(&mut self, mut from: usize) {
-        let count = self.pages.len();
-        while from < count {
-            let chunk = (count / 16).clamp(512, 8192).min(count - from);
-            let Ok(infos) = self.doc.page_infos(from, chunk) else { return };
-            for (entry, info) in self.pages.entries[from..].iter_mut().zip(&infos) {
-                entry.set_info(info);
-            }
-            from += chunk;
-            self.shared.set_pages(self.pages.clone());
-        }
-    }
-}
-
-const FIRST_MEASURED: usize = 64;
-
-/// Opens the file, asking for a password as often as necessary. `None`: the user gave up.
-fn open(shared: &Shared, commands: &Receiver<Command>, path: &Path) -> Result<Option<(Document, Option<String>)>> {
-    let doc = Document::open(path)?;
-    if !doc.needs_password() {
-        return Ok(Some((doc, None)));
-    }
-    shared.update(|s| s.phase = Phase::NeedsPassword { wrong: false });
-    loop {
-        match commands.recv() {
-            Ok(Command::Password(password)) => {
-                if doc.authenticate(&password)? {
-                    return Ok(Some((doc, Some(password))));
-                }
-                shared.update(|s| s.phase = Phase::NeedsPassword { wrong: true });
-            }
-            Ok(Command::Close) | Err(_) => return Ok(None),
-            Ok(_) => {}
-        }
-    }
-}
-
-impl Shared {
-    /// For operations added later: report a failure to the user.
-    #[allow(dead_code)]
-    fn fail(&self, title: &str, error: &Error) {
-        self.notify(Notice::Failed(title.to_owned(), error.message.clone()));
     }
 }

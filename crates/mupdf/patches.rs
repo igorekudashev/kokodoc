@@ -36,6 +36,107 @@ pub const PATCHES: &[Patch] = &[
             Replace(1, "\t\tpdf_array_push_int(ctx, w, 4);\n", "\t\tpdf_array_push_int(ctx, w, 5);\n"),
         ],
     },
+    // A stream cannot be longer than the file. But this document may read from several files, and its size is
+    // unknown while it is being saved: contents were cut off then.
+    Patch {
+        file: "source/pdf/pdf-stream.c",
+        edits: &[
+            Replace(
+                1,
+                "static int64_t\npdf_stream_length(",
+                "extern int64_t kk_readable_length(pdf_document *doc);\n\nstatic int64_t\npdf_stream_length(",
+            ),
+            Replace(1, "len > doc->file_size)", "len > kk_readable_length(doc))"),
+        ],
+    },
+    // Undo history. Before every change MuPDF walked through all objects already changed by the operation, so
+    // inserting or rotating thousands of pages took minutes. One bit per object answers the question at once.
+    Patch {
+        file: "source/pdf/pdf-object.c",
+        edits: &[
+            Replace(
+                1,
+                "\tpdf_journal_fragment *tail;\n} pdf_journal_entry;\n",
+                r#"	pdf_journal_fragment *tail;
+	unsigned char *seen; /* one bit for every object that has a fragment */
+	int seen_len;
+} pdf_journal_entry;
+
+static int kk_seen(const pdf_journal_entry *entry, int num)
+{
+	return num >= 0 && (num >> 3) < entry->seen_len && (entry->seen[num >> 3] >> (num & 7) & 1);
+}
+
+static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
+{
+	int byte = num >> 3;
+	if (num < 0)
+		return;
+	if (byte >= entry->seen_len)
+	{
+		int len = fz_maxi(byte + 1, entry->seen_len * 2) + 64;
+		entry->seen = fz_realloc(ctx, entry->seen, len);
+		memset(entry->seen + entry->seen_len, 0, len - entry->seen_len);
+		entry->seen_len = len;
+	}
+	entry->seen[byte] |= 1 << (num & 7);
+}
+"#,
+            ),
+            Replace(3, "fz_free(ctx, entry->title);\n", "fz_free(ctx, entry->title), fz_free(ctx, entry->seen);\n"),
+            Between(
+                "static void resolve_undo(",
+                "/* Call this to end an operation. */",
+                r#"static void resolve_undo(fz_context *ctx, pdf_journal_entry *entry)
+{
+	pdf_journal_fragment *current, *next;
+
+	if (entry->seen_len)
+		memset(entry->seen, 0, entry->seen_len);
+	for (current = entry->head; current; current = next)
+	{
+		next = current->next;
+		if (!kk_seen(entry, current->obj_num))
+		{
+			kk_see(ctx, entry, current->obj_num);
+			entry->tail = current;
+			continue;
+		}
+		pdf_drop_obj(ctx, current->inactive);
+		fz_drop_buffer(ctx, current->stream);
+		current->prev->next = next;
+		if (next)
+			next->prev = current->prev;
+		fz_free(ctx, current);
+	}
+}
+
+"#,
+            ),
+            Replace(
+                1,
+                "\t\t\t\tentry->prev->head = entry->head;\n\t\t\t\tentry->prev->tail = entry->tail;\n",
+                "\t\t\t\tentry->prev->head = entry->head;\n\t\t\t\tentry->prev->tail = entry->tail;\n\
+                 \t\t\t\tresolve_undo(ctx, entry->prev);\n",
+            ),
+            Replace(
+                1,
+                "\t\t/* Explicit operation. Move the entry off the pending list. */\n",
+                "\t\tfz_free(ctx, entry->seen);\n\t\tentry->seen = NULL;\n\t\tentry->seen_len = 0;\n",
+            ),
+            Replace(
+                1,
+                "\t\tfrag->stream = copy_stream;\n",
+                "\t\tfrag->stream = copy_stream;\n\t\tkk_see(ctx, entry, parent);\n",
+            ),
+            Replace(
+                1,
+                "\t\tfor (frag = entry->head; frag != NULL; frag = frag->next)\n\t\t\tif (frag->obj_num == parent)\n\
+                 \t\t\t{\n\t\t\t\tentry = NULL;\n\t\t\t\tbreak; /* Already stashed this one! */\n\t\t\t}\n",
+                "\t\tif (kk_seen(entry, parent))\n\t\t\tentry = NULL;\n",
+            ),
+        ],
+    },
     //
     // One global lock was taken for every malloc, free and reference count, so twelve threads drew a
     // drawing three times slower than one. Windows' malloc is thread-safe, and the counters are atomic now.

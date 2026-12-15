@@ -1,66 +1,46 @@
-//! The application window: tabs, toolbar, dialogs, keyboard shortcuts.
+//! The application window: tabs, toolbar, keyboard shortcuts, and everything between the interface and the
+//! documents.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
-    self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, RichText, Sense,
-    TextEdit, Ui, vec2,
+    self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
+    RichText, Sense, TextEdit, Ui, vec2,
 };
-use koko_engine::pages::PageKey;
-use koko_engine::pdf::Quad;
+use koko_engine::pages::{PageId, PageKey};
 use koko_engine::render::Renderer;
-use koko_engine::search::{Place, Query, Search};
 use koko_engine::session::{Notice, Phase, Session, Status};
 
+use crate::commands::UiCommand;
+use crate::files::{self, Dialogs, Purpose};
+use crate::messages;
+use crate::questions::{Answer, Question};
 use crate::selection;
 use crate::settings::Settings;
-use crate::sidebar::{self, Contents, Panel, Thumbnails};
+use crate::sidebar::{self, Panel, PanelView};
+use crate::tab::{Tab, select_all_text};
 use crate::theme::{self, icon};
 use crate::tiles::TileCache;
-use crate::view::{PageView, ViewAction, ZoomMode};
+use crate::view::{ViewAction, ZoomMode};
 
-const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const CLOSE_TAB: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
-const FIND: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
-const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 const ZOOM_IN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Plus);
 const ZOOM_IN_EQUALS: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Equals);
 const ZOOM_OUT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Minus);
 const ZOOM_RESET: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Num0);
+const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
 
-/// Search state of a tab.
-#[derive(Default)]
-struct Finder {
-    text: String,
-    search: Option<Arc<Search>>,
-    /// The highlighted result.
-    current: Option<Place>,
-    /// Jump to the first result as soon as it is found; the page the search started from.
-    jump_from: Option<usize>,
-    /// The current result has to be scrolled into view once its position on the page is known.
-    reveal: bool,
-    scroll_list: bool,
-}
-
-struct Tab {
-    session: Session,
-    view: PageView,
-    thumbnails: Thumbnails,
-    contents: Contents,
-    finder: Finder,
-    panel: Option<Panel>,
-    password: String,
-    page_field: Option<String>,
-}
-
-impl Tab {
-    fn title(&self, status: &Status) -> String {
-        let name = status.path.as_deref().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
-        let name = name.unwrap_or_else(|| "Новый документ".into());
-        if status.modified { format!("{name} •") } else { name }
-    }
-}
+/// Keys that work everywhere. Combinations with Shift come first: the others would match them as well.
+const SHORTCUTS: &[(Modifiers, Key, UiCommand)] = &[
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, UiCommand::SaveAs),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, UiCommand::Redo),
+    (Modifiers::COMMAND, Key::O, UiCommand::Open),
+    (Modifiers::COMMAND, Key::S, UiCommand::Save),
+    (Modifiers::COMMAND, Key::Z, UiCommand::Undo),
+    (Modifiers::COMMAND, Key::Y, UiCommand::Redo),
+    (Modifiers::COMMAND, Key::F, UiCommand::Find),
+    (Modifiers::COMMAND, Key::W, UiCommand::CloseTab),
+];
 
 /// Message in the corner that disappears by itself.
 struct Toast {
@@ -78,12 +58,17 @@ pub struct App {
     settings: Settings,
     toasts: Vec<Toast>,
     focus_search: bool,
-    /// Link waiting for confirmation.
-    open_url: Option<String>,
+    question: Option<Question>,
+    /// The window is being closed; documents with unsaved changes are dealt with one after the other.
+    quitting: bool,
     /// Text collected in the background for the clipboard.
     clipboard: Arc<Mutex<Option<String>>>,
-    /// Result of a file dialog, which runs on its own thread.
-    picked: Arc<Mutex<Vec<PathBuf>>>,
+    dialogs: Dialogs,
+    /// The part of the side panel that shows pages, where files can be dropped.
+    pages_area: Rect,
+    /// Since when a document has been busy, for showing the progress only if it takes longer.
+    busy_since: Option<f64>,
+    window_title: String,
 }
 
 impl App {
@@ -96,6 +81,7 @@ impl App {
         let for_renderer = wake.clone();
         let mut app = Self {
             renderer: Renderer::new(move || for_renderer()),
+            dialogs: Dialogs::new(wake.clone()),
             wake,
             tabs: Vec::new(),
             active: 0,
@@ -103,9 +89,12 @@ impl App {
             settings,
             toasts: Vec::new(),
             focus_search: false,
-            open_url: None,
+            question: None,
+            quitting: false,
             clipboard: Arc::default(),
-            picked: Arc::default(),
+            pages_area: Rect::NOTHING,
+            busy_since: None,
+            window_title: String::new(),
         };
         for file in files {
             app.open(&file);
@@ -113,104 +102,354 @@ impl App {
         app
     }
 
-    pub fn open(&mut self, path: &Path) {
-        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        // A file that is already open is brought to the front.
-        if let Some(at) = self.tabs.iter().position(|t| t.session.status().path.as_deref() == Some(&path)) {
-            self.active = at;
-            return;
-        }
-        self.settings.remember(&path);
-        let session = Session::open(&path, &self.renderer, self.wake.clone());
-        self.tabs.push(Tab {
-            session,
-            view: PageView::default(),
-            thumbnails: Thumbnails::default(),
-            contents: Contents::default(),
-            finder: Finder::default(),
-            panel: self.settings.panel,
-            password: String::new(),
-            page_field: None,
-        });
-        self.active = self.tabs.len() - 1;
-    }
+    // ---- for automatic tests ----
 
-    fn open_dialog(&self) {
-        let (picked, wake) = (self.picked.clone(), self.wake.clone());
-        std::thread::spawn(move || {
-            let dialog = rfd::FileDialog::new().set_title("Открыть PDF").add_filter("Документы PDF", &["pdf"]);
-            if let Some(files) = dialog.pick_files() {
-                picked.lock().unwrap().extend(files);
-                wake();
-            }
-        });
-    }
-
-    /// Shows a page of the current document, counted from 1. Used by automatic tests.
+    /// Shows a page of the current document, counted from 1.
     pub fn go_to_page(&mut self, page: usize) {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.view.go_to(page - 1, 0.0);
         }
     }
 
-    /// Number of search results in the current document. Used by automatic tests.
+    /// Number of search results in the current document.
     pub fn hit_count(&self) -> usize {
         self.tabs.get(self.active).and_then(|t| t.finder.search.as_ref()).map_or(0, |s| s.hit_count())
     }
 
-    /// Whether everything on screen is final. Used by automatic tests.
-    pub fn is_settled(&self) -> bool {
-        let searching = self.tabs.iter().any(|t| t.finder.search.as_ref().is_some_and(|s| !s.is_finished()));
-        let opening = self.tabs.iter().any(|t| t.session.status().phase == Phase::Opening);
-        self.renderer.is_idle() && !searching && !opening
+    /// State of the current document.
+    pub fn status(&self) -> Option<Status> {
+        self.tabs.get(self.active).map(|t| t.session.status())
     }
 
-    pub fn ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        // Panels leave gaps of one pixel between them.
-        ui.painter().rect_filled(ctx.content_rect(), 0.0, ui.visuals().panel_fill);
-        let picked = std::mem::take(&mut *self.picked.lock().unwrap());
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
-        for file in picked.into_iter().chain(dropped) {
-            self.open(&file);
-        }
-        if let Some(text) = self.clipboard.lock().unwrap().take() {
-            ctx.copy_text(text);
-            self.toasts
-                .push(Toast { text: "Текст скопирован".into(), error: false, until: now(&ctx) + 2.5 });
-        }
-        self.cache.begin_frame(&ctx, &self.renderer);
-        self.shortcuts(&ctx);
+    /// The next file dialog answers with these files instead of appearing.
+    pub fn prepare_answer(&mut self, files: Vec<PathBuf>) {
+        self.dialogs.prepare_answer(files);
+    }
 
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        if self.tabs.is_empty() {
-            self.welcome(ui);
-        } else {
-            self.tab_bar(ui);
-            self.document(ui);
+    /// Whether everything on screen is final.
+    pub fn is_settled(&self) -> bool {
+        self.renderer.is_idle()
+            && self.tabs.iter().all(|t| {
+                let status = t.session.status();
+                let searching = t.finder.search.as_ref().is_some_and(|s| !s.is_finished());
+                !searching && status.phase != Phase::Opening && status.busy.is_none()
+            })
+    }
+
+    // ---- documents ----
+
+    pub fn open(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // A file that is already open is brought to the front.
+        if let Some(at) = self.tab_with(&path) {
+            self.active = at;
+            return;
         }
-        self.url_dialog(&ctx);
-        self.show_toasts(&ctx);
-        self.drop_hint(&ctx);
+        self.settings.remember(&path);
+        let session = Session::open(&path, &self.renderer, self.wake.clone());
+        self.add_tab(Tab::new(session, self.settings.panel));
+    }
+
+    /// Makes a new document out of files.
+    fn join(&mut self, files: Vec<PathBuf>) {
+        let mut tab = Tab::new(
+            Session::create(files.clone(), &self.renderer, self.wake.clone()),
+            self.settings.panel.or(Some(Panel::Pages)),
+        );
+        if let [file] = &files[..] {
+            tab.suggested_name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        }
+        self.add_tab(tab);
+    }
+
+    fn add_tab(&mut self, tab: Tab) {
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn tab_with(&self, path: &Path) -> Option<usize> {
+        self.tabs.iter().position(|t| t.session.status().path.as_deref() == Some(path))
+    }
+
+    fn tab(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.session.id() == id)
+    }
+
+    fn toast(&mut self, ctx: &Context, text: impl Into<String>, error: bool) {
+        let (text, until) = (text.into(), now(ctx) + if error { 8.0 } else { 4.0 });
+        self.toasts.retain(|t| t.text != text);
+        self.toasts.push(Toast { text, error, until });
+    }
+
+    /// Closes a document, after a question if there are unsaved changes.
+    fn close_tab(&mut self, index: usize) {
+        let tab = &self.tabs[index];
+        let status = tab.session.status();
+        if status.phase == Phase::Ready && (status.modified || status.busy.is_some()) {
+            self.active = index;
+            if status.busy.is_none() {
+                self.question = Some(Question::Close { tab: tab.session.id(), name: tab.name(&status) });
+            }
+            return;
+        }
+        self.remove_tab(index);
+    }
+
+    fn remove_tab(&mut self, index: usize) {
+        self.tabs.remove(index);
+        if self.active > index || self.active == self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+    }
+
+    /// Saves a document; asks for a name or a confirmation where necessary.
+    fn save(&mut self, id: u64, confirmed: bool) {
+        let Some(tab) = self.tab(id) else { return };
+        let status = tab.session.status();
+        if status.busy.is_some() || status.phase != Phase::Ready {
+            return;
+        }
+        if status.needs_name {
+            self.save_as(id);
+        } else if status.signed && status.modified && !confirmed {
+            self.question = Some(Question::Signed { tab: id, name: tab.name(&status) });
+        } else if status.modified {
+            tab.session.save();
+        }
+    }
+
+    fn save_as(&mut self, id: u64) {
+        let Some(tab) = self.tab(id) else { return };
+        let status = tab.session.status();
+        if status.busy.is_none() && status.phase == Phase::Ready {
+            let damaged = status.needs_name && status.path.is_some();
+            let suggestion = tab.suggestion(&status, if damaged { " (исправленный)" } else { "" });
+            self.dialogs.ask(Purpose::SaveAs { tab: id }, Some(&suggestion));
+        }
+    }
+
+    /// Carries out results of file dialogs.
+    fn use_picked(&mut self, ctx: &Context) {
+        for (purpose, mut files) in self.dialogs.take() {
+            if files.is_empty() {
+                // The user changed their mind, so nothing is closed either.
+                self.quitting = false;
+                self.tabs.iter_mut().for_each(|t| t.close_when_saved = false);
+                continue;
+            }
+            match purpose {
+                Purpose::Open => files.iter().for_each(|f| self.open(f)),
+                Purpose::Join => {
+                    files::sort_by_name(&mut files);
+                    self.join(files);
+                }
+                Purpose::Insert { tab, before } => {
+                    files::sort_by_name(&mut files);
+                    if let Some(tab) = self.tab(tab) {
+                        tab.session.insert_files(files, before);
+                    }
+                }
+                Purpose::SaveAs { tab } => {
+                    let other = self.tab_with(&files[0]).filter(|&i| self.tabs[i].session.id() != tab);
+                    if other.is_some() {
+                        self.toast(ctx, "Файл с таким именем открыт в другой вкладке. Выберите другое имя.", true);
+                    } else if let Some(tab) = self.tab(tab) {
+                        tab.session.save_as(&files[0]);
+                    }
+                }
+                Purpose::Extract { tab, pages } => {
+                    if self.tab_with(&files[0]).is_some() {
+                        self.toast(ctx, "Файл с таким именем открыт в одной из вкладок. Выберите другое имя.", true);
+                    } else if let Some(tab) = self.tab(tab) {
+                        tab.session.extract(pages, &files[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    fn use_answer(&mut self, ctx: &Context, answer: Answer) {
+        self.question = None;
+        match answer {
+            Answer::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Answer::SaveAndClose(id) => {
+                if let Some(tab) = self.tab(id) {
+                    tab.close_when_saved = true;
+                }
+                self.save(id, false);
+            }
+            Answer::CloseWithoutSaving(id) => {
+                if let Some(index) = self.tabs.iter().position(|t| t.session.id() == id) {
+                    self.remove_tab(index);
+                }
+            }
+            Answer::SaveAnyway(id) => self.save(id, true),
+            Answer::SaveCopy(id) => self.save_as(id),
+            Answer::Insert(id, insertion) => {
+                if let Some(tab) = self.tab(id) {
+                    tab.session.insert(insertion);
+                }
+            }
+            Answer::Cancel => {
+                self.quitting = false;
+                self.tabs.iter_mut().for_each(|t| t.close_when_saved = false);
+            }
+        }
+    }
+
+    /// Tells the user what the documents report.
+    fn use_notices(&mut self, ctx: &Context) {
+        for index in 0..self.tabs.len() {
+            for notice in self.tabs[index].session.take_notices() {
+                let tab = &mut self.tabs[index];
+                match notice {
+                    Notice::Failed(action, reason) => {
+                        tab.close_when_saved = false;
+                        self.quitting = false;
+                        let cancelled = reason.contains("saving was cancelled");
+                        let text = if cancelled {
+                            messages::explain(&reason)
+                        } else {
+                            format!("{}. {}", messages::failure(action), messages::explain(&reason))
+                        };
+                        self.toast(ctx, text, !cancelled);
+                    }
+                    Notice::Saved(path) => {
+                        self.settings.remember(&path);
+                        self.toast(ctx, "Сохранено", false);
+                    }
+                    Notice::Extracted(path) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        self.toast(ctx, format!("Страницы записаны в «{name}»"), false);
+                    }
+                    Notice::Inserted(first, count) => {
+                        let pages = tab.session.status().pages;
+                        if let Some(at) = pages.index_of_id(first) {
+                            let end = (at + count).min(pages.len());
+                            tab.thumbnails.select(pages.entries[at..end].iter().map(|e| e.id));
+                            tab.view.go_to(at, 0.0);
+                        }
+                    }
+                    Notice::PasswordNeeded { insertion, file, wrong } => {
+                        let id = tab.session.id();
+                        self.question =
+                            Some(Question::Password { tab: id, insertion, file, wrong, text: String::new() });
+                    }
+                }
+            }
+        }
+        // Documents that were only waiting to be saved.
+        while let Some(index) = self.tabs.iter().position(|t| {
+            let status = t.session.status();
+            t.close_when_saved && !status.modified && status.busy.is_none()
+        }) {
+            self.remove_tab(index);
+        }
+    }
+
+    /// Asks about unsaved changes in one document after the other, then closes the window.
+    fn quit(&mut self, ctx: &Context) {
+        let unsettled = self.tabs.iter().position(|t| {
+            let status = t.session.status();
+            status.phase == Phase::Ready && (status.modified || status.busy.is_some())
+        });
+        if unsettled.is_some() && ctx.input(|i| i.viewport().close_requested()) {
+            self.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if !self.quitting || self.question.is_some() {
+            return;
+        }
+        match unsettled {
+            // Waits while the document is being saved or its name is being asked for.
+            Some(index) if !self.tabs[index].close_when_saved => self.close_tab(index),
+            Some(_) => {}
+            None => {
+                self.quitting = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    // ---- commands ----
+
+    fn perform(&mut self, ctx: &Context, command: UiCommand) {
+        match command {
+            UiCommand::Open => return self.dialogs.ask(Purpose::Open, None),
+            UiCommand::Join => return self.dialogs.ask(Purpose::Join, None),
+            _ if self.tabs.is_empty() => return,
+            UiCommand::CloseTab => return self.close_tab(self.active),
+            _ => {}
+        }
+        let tab = &mut self.tabs[self.active];
+        let id = tab.session.id();
+        let status = tab.session.status();
+        if status.phase != Phase::Ready {
+            return;
+        }
+        let pages = &status.pages;
+        let chosen = tab.thumbnails.chosen(pages, tab.view.current_page());
+        // New pages come behind the last chosen one.
+        let behind = |page: Option<&PageId>| -> Option<PageId> {
+            let at = pages.index_of_id(*page?)?;
+            pages.entries.get(at + 1).map(|e| e.id)
+        };
+        match command {
+            UiCommand::Open | UiCommand::Join | UiCommand::CloseTab => {}
+            UiCommand::Find => self.focus_search = true,
+            UiCommand::SelectAllPages => tab.thumbnails.select(pages.entries.iter().map(|e| e.id)),
+            _ if status.busy.is_some() => {}
+            UiCommand::Save => self.save(id, false),
+            UiCommand::SaveAs => self.save_as(id),
+            UiCommand::Undo => {
+                tab.reveal_change = status.undo.is_some();
+                tab.session.undo();
+            }
+            UiCommand::Redo => {
+                tab.reveal_change = status.redo.is_some();
+                tab.session.redo();
+            }
+            UiCommand::DeletePages => {
+                let count = chosen.len();
+                let all = count == pages.len();
+                tab.session.delete_pages(chosen);
+                if !all {
+                    self.toast(ctx, format!("Удалено: {}. Вернуть — Ctrl+Z", messages::page_count(count)), false);
+                }
+            }
+            UiCommand::RotatePages(quarters) => tab.session.rotate_pages(chosen, quarters),
+            UiCommand::InsertBlank => tab.session.insert_blank(behind(chosen.last())),
+            UiCommand::InsertFiles => {
+                self.dialogs.ask(Purpose::Insert { tab: id, before: behind(chosen.last()) }, status.path.as_deref());
+            }
+            UiCommand::ExtractPages => {
+                let suggestion = match chosen[..] {
+                    [page] => format!(", стр. {}", pages.index_of_id(page).unwrap_or(0) + 1),
+                    _ => " (часть)".into(),
+                };
+                let suggestion = tab.suggestion(&status, &suggestion);
+                self.dialogs.ask(Purpose::Extract { tab: id, pages: chosen }, Some(&suggestion));
+            }
+            UiCommand::MovePages(before) => tab.session.move_pages(chosen, before),
+        }
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
+        if self.question.is_some() {
+            return;
+        }
+        for (modifiers, key, command) in SHORTCUTS {
+            // A text field has its own history.
+            let is_history = matches!(command, UiCommand::Undo | UiCommand::Redo);
+            if is_history && ctx.text_edit_focused() {
+                continue;
+            }
+            if ctx.input_mut(|i| i.consume_key(*modifiers, *key)) {
+                self.perform(ctx, command.clone());
+            }
+        }
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
-        if pressed(&OPEN) {
-            self.open_dialog();
-        }
-        if self.tabs.is_empty() {
-            return;
-        }
-        if pressed(&CLOSE_TAB) {
-            self.close_tab(self.active);
-            return;
-        }
-        if pressed(&FIND) {
-            self.focus_search = true;
-        }
-        let editing_text = ctx.memory(|m| m.focused().is_some());
-        let tab = &mut self.tabs[self.active];
         if pressed(&ZOOM_IN) || pressed(&ZOOM_IN_EQUALS) {
             tab.view.zoom_step(true);
         }
@@ -226,13 +465,21 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
             tab.step_hit(false);
         }
-        if !editing_text {
-            if pressed(&SELECT_ALL) {
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let pages_active = tab.pages_active && tab.panel == Some(Panel::Pages);
+        if pressed(&SELECT_ALL) {
+            if pages_active {
+                self.perform(ctx, UiCommand::SelectAllPages);
+            } else {
                 tab.view.select_all();
             }
-            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-                self.copy_selection(ctx);
-            }
+        } else if pages_active && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+            self.perform(ctx, UiCommand::DeletePages);
+        }
+        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+            self.copy_selection(ctx);
         }
     }
 
@@ -254,17 +501,89 @@ impl App {
         });
     }
 
-    fn close_tab(&mut self, index: usize) {
-        self.tabs.remove(index);
-        if self.active > index || self.active == self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
+    /// Files dropped onto the pages of the side panel are inserted there, others are opened.
+    fn use_dropped(&mut self, ctx: &Context) {
+        let files = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect::<Vec<_>>());
+        if files.is_empty() {
+            return;
+        }
+        let at = files::drag_position(ctx).unwrap_or(Pos2::ZERO);
+        if let Some(tab) = self.tabs.get(self.active).filter(|t| t.panel == Some(Panel::Pages)) {
+            let status = tab.session.status();
+            let ready = status.phase == Phase::Ready && status.busy.is_none();
+            let position = tab.thumbnails.drop_position(self.pages_area, at, status.pages.len());
+            if let Some(position) = position.filter(|_| ready) {
+                let before = status.pages.entries.get(position).map(|e| e.id);
+                return tab.session.insert_files(files, before);
+            }
+        }
+        let (pictures, documents): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| files::is_picture(f));
+        documents.iter().for_each(|f| self.open(f));
+        if !pictures.is_empty() {
+            self.join(pictures);
         }
     }
 
     // ---- parts of the window ----
 
+    pub fn ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        // Panels leave gaps of one pixel between them.
+        ui.painter().rect_filled(ctx.content_rect(), 0.0, ui.visuals().panel_fill);
+        self.use_picked(&ctx);
+        self.use_dropped(&ctx);
+        let copied = self.clipboard.lock().unwrap().take();
+        if let Some(text) = copied {
+            ctx.copy_text(text);
+            self.toast(&ctx, "Текст скопирован", false);
+        }
+        self.cache.begin_frame(&ctx, &self.renderer);
+        self.shortcuts(&ctx);
+        let mut damaged = false;
+        for tab in &mut self.tabs {
+            let status = tab.session.status();
+            tab.follow_changes(&status);
+            if status.phase == Phase::Ready && !std::mem::replace(&mut tab.welcomed, true) {
+                damaged |= status.info.was_repaired;
+            }
+        }
+        if damaged {
+            let text = "Файл повреждён. Показано то, что удалось прочитать; сохраните его под новым именем, чтобы \
+                        исправить.";
+            self.toast(&ctx, text, true);
+        }
+        self.use_notices(&ctx);
+        self.quit(&ctx);
+
+        self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        self.pages_area = Rect::NOTHING;
+        if self.tabs.is_empty() {
+            self.welcome(ui);
+        } else {
+            self.tab_bar(ui);
+            self.document(ui);
+        }
+        if let Some(question) = &mut self.question
+            && let Some(answer) = question.show(&ctx)
+        {
+            self.use_answer(&ctx, answer);
+        }
+        self.show_toasts(&ctx);
+        self.drop_hint(&ctx);
+        self.update_title(&ctx);
+    }
+
+    fn update_title(&mut self, ctx: &Context) {
+        let name = self.tabs.get(self.active).map(|t| t.title(&t.session.status()));
+        let title = name.map_or_else(|| "koko-pdf".to_owned(), |n| format!("{n} — koko-pdf"));
+        if title != self.window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+    }
+
     fn tab_bar(&mut self, ui: &mut Ui) {
-        let (mut close, mut activate) = (None, None);
+        let (mut close, mut activate, mut open) = (None, None, false);
         let fill = if ui.visuals().dark_mode { Color32::from_gray(24) } else { Color32::from_gray(234) };
         egui::Panel::top("tabs")
             .frame(Frame::new().fill(fill).inner_margin(Margin { left: 6, right: 6, top: 5, bottom: 0 }))
@@ -275,24 +594,15 @@ impl App {
                     for (i, tab) in self.tabs.iter().enumerate() {
                         let status = tab.session.status();
                         let title = tab.title(&status);
-                        let is_active = i == self.active;
-                        let galley =
-                            ui.painter().layout(title, FontId::proportional(13.0), ui.visuals().text_color(), 220.0);
-                        let galley = if galley.rows.len() > 1 {
-                            let mut job = egui::text::LayoutJob::simple_singleline(
-                                tab.title(&status),
-                                FontId::proportional(13.0),
-                                ui.visuals().text_color(),
-                            );
-                            job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
-                            ui.painter().layout_job(job)
-                        } else {
-                            galley
-                        };
+                        let color = ui.visuals().text_color();
+                        let mut job =
+                            egui::text::LayoutJob::simple_singleline(title.clone(), FontId::proportional(13.0), color);
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
+                        let galley = ui.painter().layout_job(job);
                         let width = galley.size().x + 46.0;
                         let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, tab.title(&status)));
-                        let background = if is_active {
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, &title));
+                        let background = if i == self.active {
                             ui.visuals().panel_fill
                         } else if response.hovered() {
                             ui.visuals().widgets.hovered.weak_bg_fill
@@ -302,11 +612,9 @@ impl App {
                         let corners = egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
                         ui.painter().rect_filled(rect, corners, background);
                         let text_at = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
-                        ui.painter().galley(text_at, galley, ui.visuals().text_color());
-                        let cross = egui::Rect::from_center_size(
-                            egui::pos2(rect.right() - 17.0, rect.center().y),
-                            vec2(20.0, 20.0),
-                        );
+                        ui.painter().galley(text_at, galley, color);
+                        let cross =
+                            Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), vec2(20.0, 20.0));
                         let cross_response = ui
                             .interact(cross, response.id.with("close"), Sense::click())
                             .on_hover_text("Закрыть (Ctrl+W)");
@@ -329,12 +637,13 @@ impl App {
                             response.on_hover_text(path.display().to_string());
                         }
                     }
-                    if theme::icon_button_sized(ui, icon::ADD, "Открыть файл (Ctrl+O)", true, false, 28.0).clicked()
-                    {
-                        self.open_dialog();
-                    }
+                    open =
+                        theme::icon_button_sized(ui, icon::ADD, "Открыть файл (Ctrl+O)", true, false, 28.0).clicked();
                 });
             });
+        if open {
+            self.perform(ui.ctx(), UiCommand::Open);
+        }
         if let Some(i) = activate {
             self.active = i;
         }
@@ -344,18 +653,8 @@ impl App {
     }
 
     fn document(&mut self, ui: &mut Ui) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let active = self.active;
-        let status = self.tabs[active].session.status();
-        for notice in self.tabs[active].session.take_notices() {
-            let (text, error) = match notice {
-                Notice::Info(text) => (text, false),
-                Notice::Failed(title, reason) => (format!("{title}: {reason}"), true),
-            };
-            self.toasts.push(Toast { text, error, until: now(ui.ctx()) + if error { 8.0 } else { 3.5 } });
-        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let status = tab.session.status();
         match &status.phase {
             Phase::Ready => {}
             Phase::Opening => {
@@ -366,16 +665,19 @@ impl App {
                 self.failed(ui, &status, reason);
                 return;
             }
-            Phase::NeedsPassword { wrong } => {
-                self.password(ui, &status, *wrong);
+            Phase::NeedsPassword { file, wrong } => {
+                self.password(ui, file, *wrong);
                 return;
             }
         }
 
-        self.toolbar(ui, &status);
+        let mut commands = Vec::new();
+        self.toolbar(ui, &status, &mut commands);
+        self.progress(ui, &status);
         let mut wanted = Vec::new();
         let mut actions = Vec::new();
-        let tab = &mut self.tabs[active];
+        let files_at = if ui.input(|i| i.raw.hovered_files.is_empty()) { None } else { files::drag_position(ui.ctx()) };
+        let tab = &mut self.tabs[self.active];
         tab.follow_search();
 
         if let Some(panel) = tab.panel {
@@ -384,7 +686,7 @@ impl App {
                 .frame(frame)
                 .resizable(true)
                 .default_size(190.0)
-                .size_range(150.0..=640.0)
+                .size_range(164.0..=640.0)
                 .show(ui, |ui| {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -403,15 +705,23 @@ impl App {
                     ui.add_space(2.0);
                     match panel {
                         Panel::Pages => {
-                            let current = tab.view.current_page();
-                            let (thumbs, clicked) = tab.thumbnails.show(
-                                ui,
-                                &tab.session,
-                                &status,
-                                &self.renderer,
-                                &mut self.cache,
-                                current,
-                            );
+                            let view = PanelView {
+                                session: &tab.session,
+                                status: &status,
+                                renderer: &self.renderer,
+                                current: tab.view.current_page(),
+                                visible: tab.view.visible_pages(),
+                                active: tab.pages_active,
+                                files_at,
+                            };
+                            let area = ui.available_rect_before_wrap();
+                            let pressed = ui.input(|i| i.pointer.any_pressed());
+                            if pressed && ui.rect_contains_pointer(area) {
+                                tab.pages_active = true;
+                            }
+                            let (thumbs, clicked) = tab.thumbnails.show(ui, &view, &mut self.cache, &mut commands);
+                            // Without the row of buttons above the pages.
+                            self.pages_area = Rect::from_min_max(egui::pos2(area.left(), area.top() + 34.0), area.max);
                             if let Some(page) = clicked {
                                 tab.view.go_to(page, 0.0);
                             }
@@ -449,16 +759,23 @@ impl App {
         self.renderer.set_wanted(session.shared(), tiles);
         for action in actions {
             match action {
-                ViewAction::OpenUrl(url) => self.open_url = Some(url),
+                ViewAction::OpenUrl(url) => self.question = Some(Question::OpenUrl(url)),
+                ViewAction::Pressed => tab.pages_active = false,
             }
+        }
+        for command in commands {
+            self.perform(ui.ctx(), command);
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, status: &Status) {
+    fn toolbar(&mut self, ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
         let focus_search = std::mem::take(&mut self.focus_search);
-        let mut open = false;
         let tab = &mut self.tabs[self.active];
         let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(8, 5));
+        let free = status.busy.is_none();
+        // Narrow windows do without buttons that have an equivalent elsewhere.
+        let width = ui.available_width();
+        let (show_zoom, show_arrows) = (width > 940.0, width > 800.0);
         egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -466,95 +783,88 @@ impl App {
                 if theme::icon_button(ui, icon::PAGES, "Боковая панель", true, shown).clicked() {
                     tab.panel = if shown { None } else { Some(Panel::Pages) };
                 }
-                open = theme::icon_button(ui, icon::OPEN, "Открыть файл (Ctrl+O)", true, false).clicked();
+                let mut button = |ui: &mut Ui, symbol: &str, hint: &str, enabled: bool, command: UiCommand| {
+                    if theme::icon_button(ui, symbol, hint, enabled, false).clicked() {
+                        commands.push(command);
+                    }
+                };
+                button(ui, icon::OPEN, "Открыть файл (Ctrl+O)", true, UiCommand::Open);
+                let can_save = free && (status.modified || status.needs_name);
+                button(ui, icon::SAVE, "Сохранить (Ctrl+S)", can_save, UiCommand::Save);
                 theme::divider(ui);
-
-                // Page navigation.
-                let (current, count) = (tab.view.current_page(), status.pages.len());
-                if theme::icon_button(ui, icon::UP, "Предыдущая страница (←)", current > 0, false).clicked()
-                {
-                    tab.view.go_to(current - 1, 0.0);
-                }
-                if theme::icon_button(ui, icon::DOWN, "Следующая страница (→)", current + 1 < count, false).clicked()
-                {
-                    tab.view.go_to(current + 1, 0.0);
-                }
-                let mut text = tab.page_field.clone().unwrap_or_else(|| (current + 1).to_string());
-                let digits = count.to_string().len().max(2);
-                let field = ui.add(
-                    TextEdit::singleline(&mut text)
-                        .id(egui::Id::unique("page-number"))
-                        .desired_width(digits as f32 * 9.0 + 22.0)
-                        .align(egui::Align2::CENTER_CENTER),
-                );
-                if field.gained_focus() {
-                    select_all_text(ui, &field, text.chars().count());
-                }
-                if field.has_focus() {
-                    tab.page_field = Some(text);
-                } else if let Some(text) = tab.page_field.take()
-                    && field.lost_focus()
-                    && ui.input(|i| i.key_pressed(Key::Enter))
-                    && let Ok(page) = text.trim().parse::<usize>()
-                {
-                    tab.view.go_to(page.clamp(1, count) - 1, 0.0);
-                }
-                ui.label(RichText::new(format!("из {count}")).color(theme::weak(ui)));
+                let hint = |what: &str, step: Option<_>, keys: &str| match step {
+                    Some(step) => format!("{what}: {} ({keys})", messages::step(step)),
+                    None => format!("{what} ({keys})"),
+                };
+                let undo = hint("Отменить", status.undo, "Ctrl+Z");
+                button(ui, icon::UNDO, &undo, free && status.undo.is_some(), UiCommand::Undo);
+                let redo = hint("Вернуть", status.redo, "Ctrl+Y");
+                button(ui, icon::REDO, &redo, free && status.redo.is_some(), UiCommand::Redo);
                 theme::divider(ui);
+                tab.navigation(ui, status.pages.len(), show_arrows);
+                theme::divider(ui);
+                tab.zoom_controls(ui, show_zoom);
 
-                // Zoom.
-                if theme::icon_button(ui, icon::ZOOM_OUT, "Мельче (Ctrl+−)", true, false).clicked() {
-                    tab.view.zoom_step(false);
-                }
-                let percent = format!("{:.0} %", tab.view.percent());
-                egui::containers::menu::MenuButton::new(percent).ui(ui, |ui| {
-                    ui.set_min_width(150.0);
-                    if ui.button("По ширине окна").clicked() {
-                        tab.view.set_mode(ZoomMode::FitWidth);
-                    }
-                    if ui.button("Страница целиком").clicked() {
-                        tab.view.set_mode(ZoomMode::FitPage);
-                    }
-                    ui.separator();
-                    for p in [50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 400.0, 800.0] {
-                        if ui.button(format!("{p:.0} %")).clicked() {
-                            tab.view.set_percent(p);
-                        }
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    more_menu(ui, status, commands);
+                    tab.search_field(ui, focus_search, width > 720.0);
                 });
-                if theme::icon_button(ui, icon::ZOOM_IN, "Крупнее (Ctrl++)", true, false).clicked() {
-                    tab.view.zoom_step(true);
-                }
-                if theme::icon_button(ui, icon::FIT_WIDTH, "По ширине окна", true, tab.view.mode == ZoomMode::FitWidth)
-                    .clicked()
-                {
-                    tab.view.set_mode(ZoomMode::FitWidth);
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| tab.search_field(ui, focus_search));
             });
         });
-        if open {
-            self.open_dialog();
+    }
+
+    /// Shows how far a long operation is.
+    fn progress(&mut self, ui: &mut Ui, status: &Status) {
+        let Some(busy) = &status.busy else {
+            self.busy_since = None;
+            return;
+        };
+        let since = *self.busy_since.get_or_insert(now(ui.ctx()));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+        if now(ui.ctx()) - since < 0.4 {
+            return;
         }
+        let tab = &self.tabs[self.active];
+        let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(12, 6));
+        egui::Panel::bottom("progress").frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(messages::progress(busy.action));
+                let written = busy.progress.written();
+                if busy.expected > 0 && written > 0 {
+                    let part = (written as f32 / busy.expected as f32).min(0.99);
+                    ui.add(egui::ProgressBar::new(part).desired_width(260.0).show_percentage());
+                } else {
+                    ui.spinner();
+                }
+                if ui.button("Отмена").clicked() {
+                    tab.session.cancel();
+                }
+            });
+        });
     }
 
     fn welcome(&mut self, ui: &mut Ui) {
+        let mut command = None;
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.16).max(20.0));
+                ui.add_space((ui.available_height() * 0.14).max(16.0));
                 ui.label(RichText::new(icon::DOCUMENT).font(theme::icon_font(44.0)).color(theme::ACCENT));
                 ui.add_space(6.0);
                 ui.label(theme::heading("koko-pdf"));
                 ui.label(RichText::new("Просмотр и правка PDF").color(theme::weak(ui)));
                 ui.add_space(16.0);
-                let text = theme::icon_text(ui, icon::OPEN, "Открыть файл");
-                if ui.add(egui::Button::new(text).min_size(vec2(200.0, 38.0))).clicked() {
-                    self.open_dialog();
+                for (symbol, text, what) in [
+                    (icon::OPEN, "Открыть файл", UiCommand::Open),
+                    (icon::JOIN, "Соединить файлы в один", UiCommand::Join),
+                ] {
+                    let text = theme::icon_text(ui, symbol, text);
+                    if ui.add(egui::Button::new(text).min_size(vec2(230.0, 38.0))).clicked() {
+                        command = Some(what);
+                    }
                 }
                 ui.add_space(4.0);
                 ui.label(RichText::new("или перетащите PDF в это окно").small().color(theme::weak(ui)));
-                ui.add_space(26.0);
+                ui.add_space(24.0);
                 let recent = self.settings.recent.clone();
                 if recent.is_empty() {
                     return;
@@ -570,6 +880,9 @@ impl App {
                 }
             });
         });
+        if let Some(command) = command {
+            self.perform(ui.ctx(), command);
+        }
     }
 
     fn failed(&mut self, ui: &mut Ui, status: &Status, reason: &str) {
@@ -582,7 +895,7 @@ impl App {
                 if let Some(path) = &status.path {
                     ui.label(path.display().to_string());
                 }
-                ui.label(RichText::new(crate::messages::explain(reason)).color(theme::weak(ui)));
+                ui.label(RichText::new(messages::explain(reason)).color(theme::weak(ui)));
                 ui.add_space(10.0);
                 close = ui.button("Закрыть вкладку").clicked();
             });
@@ -592,14 +905,15 @@ impl App {
         }
     }
 
-    fn password(&mut self, ui: &mut Ui, status: &Status, wrong: bool) {
+    fn password(&mut self, ui: &mut Ui, file: &Path, wrong: bool) {
         let tab = &mut self.tabs[self.active];
         egui::CentralPanel::default().show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.label(RichText::new(icon::LOCK).font(theme::icon_font(32.0)).color(theme::weak(ui)));
                 ui.label(theme::heading("Документ защищён паролем"));
-                ui.label(RichText::new(tab.title(status)).color(theme::weak(ui)));
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                ui.label(RichText::new(name).color(theme::weak(ui)));
                 ui.add_space(8.0);
                 let field = ui.add(
                     TextEdit::singleline(&mut tab.password).password(true).hint_text("Пароль").desired_width(240.0),
@@ -619,35 +933,6 @@ impl App {
                 }
             });
         });
-    }
-
-    fn url_dialog(&mut self, ctx: &Context) {
-        let Some(url) = self.open_url.clone() else { return };
-        let mut answer = None;
-        let modal = egui::Modal::new(egui::Id::unique("open-url")).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(RichText::new("Открыть ссылку в браузере?").font(theme::semibold(16.0)));
-            ui.add_space(4.0);
-            ui.add(egui::Label::new(&url).wrap());
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Открыть").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("Отмена").clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-        if modal.should_close() {
-            answer = Some(false);
-        }
-        if let Some(open) = answer {
-            if open {
-                ctx.open_url(egui::OpenUrl::new_tab(url));
-            }
-            self.open_url = None;
-        }
     }
 
     fn show_toasts(&mut self, ctx: &Context) {
@@ -676,21 +961,50 @@ impl App {
         if ctx.input(|i| i.raw.hovered_files.is_empty()) {
             return;
         }
-        let area = ctx.content_rect();
+        let over_pages = files::drag_position(ctx).is_some_and(|at| self.pages_area.contains(at));
+        // The place among the pages is marked by the side panel itself.
+        let (area, text) = if over_pages {
+            let area = ctx.content_rect();
+            (Rect::from_min_max(egui::pos2(self.pages_area.right(), area.top()), area.max), "Отпустите, чтобы вставить")
+        } else {
+            (ctx.content_rect(), "Отпустите, чтобы открыть")
+        };
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("drop")));
         painter.rect_filled(area, 0.0, Color32::from_black_alpha(130));
-        painter.text(
-            area.center(),
-            egui::Align2::CENTER_CENTER,
-            "Отпустите, чтобы открыть",
-            FontId::proportional(26.0),
-            Color32::WHITE,
-        );
+        let font = FontId::proportional(26.0);
+        painter.text(area.center(), egui::Align2::CENTER_CENTER, text, font, Color32::WHITE);
+        // The position is asked from Windows: it does not announce movements.
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
 }
 
+/// Rarely needed commands.
+fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
+    let free = status.busy.is_none();
+    let button = egui::Button::new(RichText::new(icon::MORE).font(theme::icon_font(16.0))).min_size(vec2(32.0, 32.0));
+    let (response, _) =
+        egui::containers::menu::MenuButton::from_button(button.frame_when_inactive(false)).ui(ui, |ui| {
+            ui.set_min_width(290.0);
+            let mut item = |ui: &mut Ui, symbol: &str, text: &str, keys: &str, command: UiCommand| {
+                let button = egui::Button::new(theme::icon_text(ui, symbol, text)).shortcut_text(keys);
+                if ui.add_enabled(free, button).clicked() {
+                    commands.push(command);
+                }
+            };
+            item(ui, icon::SAVE_AS, "Сохранить как…", "Ctrl+Shift+S", UiCommand::SaveAs);
+            item(ui, icon::EXTRACT, "Сохранить страницы в новый файл…", "", UiCommand::ExtractPages);
+            ui.separator();
+            item(ui, icon::PAGE, "Вставить пустую страницу", "", UiCommand::InsertBlank);
+            item(ui, icon::ADD, "Вставить страницы из файлов…", "", UiCommand::InsertFiles);
+            item(ui, icon::JOIN, "Соединить файлы в новый документ…", "", UiCommand::Join);
+        });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Другие действия"));
+    response.on_hover_text("Другие действия");
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.dialogs.set_owner(frame);
         App::ui(self, ui);
         let (size, maximized) = ui.input(|i| {
             let v = i.viewport();
@@ -708,160 +1022,74 @@ impl eframe::App for App {
     }
 }
 
-fn now(ctx: &Context) -> f64 {
+pub fn now(ctx: &Context) -> f64 {
     ctx.input(|i| i.time)
 }
 
-/// Selects the whole text of a field that just got the focus.
-fn select_all_text(ui: &Ui, field: &egui::Response, length: usize) {
-    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), field.id) {
-        let range = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(length));
-        state.cursor.set_char_range(Some(range));
-        state.store(ui.ctx(), field.id);
-    }
-}
-
 impl Tab {
-    fn search_field(&mut self, ui: &mut Ui, focus: bool) {
-        let finder = &mut self.finder;
-        let count = finder.search.as_ref().map_or(0, |s| s.hit_count());
-        if theme::icon_button(ui, icon::DOWN, "Следующее совпадение (F3)", count > 0, false).clicked()
-        {
-            self.step_hit(true);
-            return;
+    fn navigation(&mut self, ui: &mut Ui, count: usize, show_arrows: bool) {
+        let current = self.view.current_page();
+        if show_arrows {
+            if theme::icon_button(ui, icon::UP, "Предыдущая страница (←)", current > 0, false).clicked()
+            {
+                self.view.go_to(current - 1, 0.0);
+            }
+            if theme::icon_button(ui, icon::DOWN, "Следующая страница (→)", current + 1 < count, false).clicked()
+            {
+                self.view.go_to(current + 1, 0.0);
+            }
         }
-        if theme::icon_button(ui, icon::UP, "Предыдущее совпадение (Shift+F3)", count > 0, false).clicked()
-        {
-            self.step_hit(false);
-            return;
-        }
-        let finder = &mut self.finder;
-        if finder.search.is_some() {
-            let position = finder.position().map_or_else(|| "–".to_owned(), |p| (p + 1).to_string());
-            ui.label(RichText::new(format!("{position} / {count}")).color(theme::weak(ui)));
-        }
+        let mut text = self.page_field.clone().unwrap_or_else(|| (current + 1).to_string());
+        let digits = count.to_string().len().max(2);
         let field = ui.add(
-            TextEdit::singleline(&mut finder.text)
-                .id(egui::Id::unique("search"))
-                .hint_text("Найти (Ctrl+F)")
-                .desired_width(190.0),
+            TextEdit::singleline(&mut text)
+                .id(egui::Id::unique("page-number"))
+                .desired_width(digits as f32 * 9.0 + 22.0)
+                .align(egui::Align2::CENTER_CENTER),
         );
-        if focus {
-            field.request_focus();
-            select_all_text(ui, &field, finder.text.chars().count());
+        if field.gained_focus() {
+            select_all_text(ui, &field, text.chars().count());
         }
-        if field.changed() {
-            self.start_search();
+        if field.has_focus() {
+            self.page_field = Some(text);
+        } else if let Some(text) = self.page_field.take()
+            && field.lost_focus()
+            && ui.input(|i| i.key_pressed(Key::Enter))
+            && let Ok(page) = text.trim().parse::<usize>()
+        {
+            self.view.go_to(page.clamp(1, count) - 1, 0.0);
         }
-        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            let back = ui.input(|i| i.modifiers.shift);
-            self.step_hit(!back);
-            field.request_focus();
-        }
+        ui.label(RichText::new(format!("из {count}")).color(theme::weak(ui)));
     }
 
-    fn start_search(&mut self) {
-        let finder = &mut self.finder;
-        if let Some(old) = finder.search.take() {
-            old.stop();
+    fn zoom_controls(&mut self, ui: &mut Ui, show_buttons: bool) {
+        if show_buttons && theme::icon_button(ui, icon::ZOOM_OUT, "Мельче (Ctrl+−)", true, false).clicked() {
+            self.view.zoom_step(false);
         }
-        finder.current = None;
-        // One letter matches almost everything; wait for the second one.
-        let query = Query::new(&finder.text).filter(|_| finder.text.trim().chars().count() > 1);
-        if let Some(query) = query {
-            let from = self.view.current_page();
-            finder.search = Some(self.session.search(query, from));
-            finder.jump_from = Some(from);
-            if self.panel.is_some() {
-                self.panel = Some(Panel::Search);
+        let percent = format!("{:.0} %", self.view.percent());
+        egui::containers::menu::MenuButton::new(percent).ui(ui, |ui| {
+            ui.set_min_width(150.0);
+            if ui.button("По ширине окна").clicked() {
+                self.view.set_mode(ZoomMode::FitWidth);
             }
-        }
-    }
-
-    /// Jumps to the first result once it is known.
-    fn follow_search(&mut self) {
-        if let (Some(from), Some(search)) = (self.finder.jump_from, self.finder.search.clone()) {
-            let wrapped = || if search.is_finished() { search.first_from(0) } else { None };
-            if let Some(place) = search.first_from(from).or_else(wrapped) {
-                self.finder.current = Some(place);
-                self.finder.jump_from = None;
-                self.finder.scroll_list = true;
-                self.show_hit();
-            } else if search.is_finished() {
-                self.finder.jump_from = None;
+            if ui.button("Страница целиком").clicked() {
+                self.view.set_mode(ZoomMode::FitPage);
             }
-        }
-        if self.finder.reveal {
-            self.reveal_hit();
-        }
-    }
-
-    fn step_hit(&mut self, forward: bool) {
-        let Some(search) = &self.finder.search else { return };
-        let count = search.hit_count();
-        if count == 0 {
-            return;
-        }
-        let position = match self.finder.current.map(|c| search.position(c)) {
-            None => 0,
-            Some(p) if forward => (p + 1) % count,
-            Some(p) => (p + count - 1) % count,
-        };
-        self.finder.current = search.place(position);
-        self.finder.scroll_list = true;
-        self.show_hit();
-    }
-
-    /// Scrolls to the current result: first to its page, then to the exact place.
-    fn show_hit(&mut self) {
-        self.finder.reveal = true;
-        self.reveal_hit();
-        if let (true, Some(place)) = (self.finder.reveal, self.finder.current) {
-            self.view.go_to(place.page, 0.0);
-        }
-    }
-
-    fn reveal_hit(&mut self) {
-        let finder = &self.finder;
-        let found = finder.current.and_then(|place| {
-            let search = finder.search.as_ref()?;
-            Some((place, search.key(place)?, search))
+            ui.separator();
+            for p in [50.0, 75.0, 100.0, 125.0, 150.0, 200.0, 400.0, 800.0] {
+                if ui.button(format!("{p:.0} %")).clicked() {
+                    self.view.set_percent(p);
+                }
+            }
         });
-        let Some((place, key, search)) = found else {
-            self.finder.reveal = false;
-            return;
-        };
-        let Some(details) = self.session.page_details(key) else { return };
-        let quads = search.query.locate(&details.text);
-        self.finder.reveal = false;
-        if let Some(quad) = quads.get(place.number).and_then(|q| q.first()) {
-            self.view.reveal(place.page, &quad.bounds());
+        if show_buttons {
+            if theme::icon_button(ui, icon::ZOOM_IN, "Крупнее (Ctrl++)", true, false).clicked() {
+                self.view.zoom_step(true);
+            }
+            let fits = self.view.mode == ZoomMode::FitWidth;
+            if theme::icon_button(ui, icon::FIT_WIDTH, "По ширине окна", true, fits).clicked() {
+                self.view.set_mode(ZoomMode::FitWidth);
+            }
         }
-    }
-}
-
-impl Finder {
-    /// Position of the current result in the list.
-    fn position(&self) -> Option<usize> {
-        Some(self.search.as_ref()?.position(self.current?))
-    }
-
-    /// Coloured marks for results on a page.
-    fn highlights(&self, session: &Session, page: usize, key: PageKey) -> Vec<(Quad, Color32)> {
-        let Some(search) = &self.search else { return Vec::new() };
-        if search.key(Place { page, number: 0 }) != Some(key) {
-            return Vec::new();
-        }
-        let Some(details) = session.page_details(key) else { return Vec::new() };
-        let mut marks = Vec::new();
-        for (number, quads) in search.query.locate(&details.text).into_iter().enumerate() {
-            let color = if self.current == Some(Place { page, number }) {
-                Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x00, 130)
-            } else {
-                Color32::from_rgba_unmultiplied(0xFF, 0xD6, 0x00, 100)
-            };
-            marks.extend(quads.into_iter().map(|q| (q, color)));
-        }
-        marks
     }
 }

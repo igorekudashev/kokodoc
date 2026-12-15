@@ -37,6 +37,8 @@ pub enum ZoomMode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewAction {
     OpenUrl(String),
+    /// The user pressed the mouse button in the view: keys belong to it from now on.
+    Pressed,
 }
 
 pub struct PageView {
@@ -122,6 +124,12 @@ impl PageView {
     pub fn current_page(&self) -> usize {
         let y = self.y.destination() + f64::from(self.area.height().max(0.0)) / 3.0;
         self.column.page_at(y, self.zoom)
+    }
+
+    /// All pages that can be seen, at least partly, when a running animation has ended.
+    pub fn visible_pages(&self) -> std::ops::Range<usize> {
+        let top = self.y.destination();
+        self.column.visible(top, top + f64::from(self.area.height().max(0.0)), self.zoom)
     }
 
     /// Scrolls to a page; `offset` is the distance from its top in points.
@@ -212,6 +220,9 @@ impl PageView {
     }
 
     fn apply_zoom_mode(&mut self) {
+        if !self.area.is_positive() {
+            return; // not shown yet
+        }
         let page = self.current_page();
         let Some(entry) = self.pages.entries.get(page) else { return };
         let free = self.area.size() - vec2(2.0 * GAP as f32 + BAR, 2.0 * GAP as f32);
@@ -229,20 +240,20 @@ impl PageView {
     }
 
     /// Takes over a changed page list, keeping the page at the top of the view in place.
-    fn update_pages(&mut self, status: &Status) {
+    pub fn update_pages(&mut self, status: &Status) {
         if self.revision == status.revision {
             return;
         }
         let top = (!self.column.is_empty()).then(|| {
             let page = self.column.page_at(self.y.offset, self.zoom);
-            (page, self.pages.entries[page].key, self.y.offset - self.column.top(page, self.zoom))
+            (page, self.pages.entries[page].id, self.y.offset - self.column.top(page, self.zoom))
         });
         let old = std::mem::replace(&mut self.pages, status.pages.clone());
         self.column = Column::new(&self.pages);
         self.revision = status.revision;
-        if let Some((page, key, offset)) = top {
-            let same = self.pages.entries.get(page).is_some_and(|e| e.key == key);
-            let page = if same { page } else { self.pages.index_of(key).unwrap_or(page) };
+        if let Some((page, id, offset)) = top {
+            let same = self.pages.entries.get(page).is_some_and(|e| e.id == id);
+            let page = if same { page } else { self.pages.index_of_id(id).unwrap_or(page) };
             let destination = self.y.destination() - self.y.offset;
             self.y.jump(self.column.top(page.min(self.column.len().saturating_sub(1)), self.zoom) + offset);
             if destination != 0.0 {
@@ -254,6 +265,8 @@ impl PageView {
             old.len() == self.pages.len() && old.entries.iter().zip(&self.pages.entries).all(|(a, b)| a.key == b.key);
         if !same_pages {
             self.selection = None;
+            // A turned page should fit the window again.
+            self.apply_zoom_mode();
         }
     }
 
@@ -293,6 +306,9 @@ impl PageView {
         }
 
         let response = ui.allocate_rect(area, Sense::click_and_drag());
+        if response.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
+            actions.push(ViewAction::Pressed);
+        }
         self.keyboard(ui);
         self.wheel(ui, &response);
         let before = self.y.offset;
@@ -538,8 +554,12 @@ impl PageView {
         } else if response.clicked()
             && let Some(link) = link
         {
-            match link.page {
-                Some((target, y)) => self.go_to(target, if y.is_finite() { y } else { 0.0 }),
+            match link.target {
+                Some((target, y)) => {
+                    if let Some(page) = self.pages.index_of_id(target) {
+                        self.go_to(page, if y.is_finite() { y } else { 0.0 });
+                    }
+                }
                 None if !link.uri.is_empty() => actions.push(ViewAction::OpenUrl(link.uri.clone())),
                 None => {}
             }

@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{NonNull, null, null_mut};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::ffi;
@@ -22,6 +23,8 @@ pub struct Document {
     raw: NonNull<ffi::pdf_document>,
     /// Which versions of changed objects earlier saves have written to the file.
     disk: NonNull<ffi::kk_disk_state>,
+    /// The file itself when it was opened from memory; released after the document.
+    _memory: Option<Arc<Vec<u8>>>,
     /// `Send` but not `Sync`: MuPDF allows only one thread at a time inside a document.
     _not_sync: PhantomData<UnsafeCell<()>>,
 }
@@ -121,6 +124,15 @@ pub struct Link {
     pub uri: String,
 }
 
+pub type ImageInfo = ffi::kk_image_info;
+
+/// Unsaved changes of a document.
+#[derive(Clone, Debug)]
+pub enum Changes {
+    Memory(Vec<u8>),
+    File(std::path::PathBuf),
+}
+
 /// Cancels a running operation from another thread.
 pub struct Cookie(UnsafeCell<ffi::fz_cookie>);
 
@@ -150,7 +162,7 @@ fn cookie_ptr(cookie: Option<&Cookie>) -> *mut ffi::fz_cookie {
 }
 
 /// Zero-terminated UTF-16 for Windows functions.
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
@@ -158,7 +170,7 @@ impl Document {
     fn from_raw(raw: *mut ffi::pdf_document) -> Result<Self> {
         let raw = NonNull::new(raw).ok_or_else(|| Error::new("no document"))?;
         let disk = NonNull::new(unsafe { ffi::kk_new_disk_state() }).expect("out of memory");
-        Ok(Self { raw, disk, _not_sync: PhantomData })
+        Ok(Self { raw, disk, _memory: None, _not_sync: PhantomData })
     }
 
     pub(crate) fn raw(&self) -> *mut ffi::pdf_document {
@@ -166,29 +178,40 @@ impl Document {
     }
 
     pub fn open(path: &Path) -> Result<Self> {
-        Self::open_with_changes(path, 0, &[])
+        Self::open_parts(Some(path), -1, &[], None)
+    }
+
+    /// A new document without pages.
+    pub fn create() -> Result<Self> {
+        Self::open_parts(None, 0, &[], None)
     }
 
     /// Opens an independent copy of a document with unsaved changes: the first `file_len` bytes of the
-    /// file followed by the result of [`Document::changes`].
-    pub fn open_with_changes(path: &Path, file_len: i64, changes: &[u8]) -> Result<Self> {
+    /// file followed by the changes. No path: the document was made with [`Document::create`].
+    pub fn open_with_changes(path: Option<&Path>, file_len: i64, changes: &Changes) -> Result<Self> {
+        match changes {
+            Changes::Memory(data) => Self::open_parts(path, file_len, data, None),
+            Changes::File(tail) => Self::open_parts(path, file_len, &[], Some(tail)),
+        }
+    }
+
+    fn open_parts(path: Option<&Path>, file_len: i64, tail: &[u8], tail_path: Option<&Path>) -> Result<Self> {
         let mut raw = null_mut();
-        let path = wide(path);
-        check(unsafe { ffi::kk_open(ctx(), path.as_ptr(), file_len, changes.as_ptr(), changes.len(), &mut raw) })?;
+        let path = path.map(wide);
+        let path = path.as_ref().map_or(null(), |p| p.as_ptr());
+        let tail_path = tail_path.map(wide);
+        let tail_path = tail_path.as_ref().map_or(null(), |p| p.as_ptr());
+        check(unsafe { ffi::kk_open(ctx(), path, file_len, tail.as_ptr(), tail.len(), tail_path, &mut raw) })?;
         Self::from_raw(raw)
     }
 
-    pub fn open_memory(data: &[u8]) -> Result<Self> {
+    /// Several documents can share the same memory.
+    pub fn open_memory(data: Arc<Vec<u8>>) -> Result<Self> {
         let mut raw = null_mut();
         check(unsafe { ffi::kk_open_memory(ctx(), data.as_ptr(), data.len(), &mut raw) })?;
-        Self::from_raw(raw)
-    }
-
-    /// An empty document without pages.
-    pub fn create() -> Result<Self> {
-        let mut raw = null_mut();
-        check(unsafe { ffi::kk_create(ctx(), &mut raw) })?;
-        Self::from_raw(raw)
+        let mut doc = Self::from_raw(raw)?;
+        doc._memory = Some(data);
+        Ok(doc)
     }
 
     /// Frees parsed objects that are not in use. Only for documents without changes.
@@ -305,6 +328,81 @@ impl Document {
             .collect())
     }
 
+    // ---- changing the page list ----
+
+    /// Removes the marked pages with their bookmarks and form fields; `marked` has one entry per page.
+    pub fn remove_pages(&self, marked: &[bool]) -> Result<()> {
+        let marked: Vec<u8> = marked.iter().map(|&m| m as u8).collect();
+        check(unsafe { ffi::kk_remove_pages(ctx(), self.raw(), marked.as_ptr(), marked.len() as i32) })
+    }
+
+    /// Moves the marked pages, in their order, in front of page `before` (counted before the move).
+    pub fn move_pages(&self, marked: &[bool], before: usize) -> Result<()> {
+        let marked: Vec<u8> = marked.iter().map(|&m| m as u8).collect();
+        check(unsafe { ffi::kk_move_pages(ctx(), self.raw(), marked.as_ptr(), marked.len() as i32, before as i32) })
+    }
+
+    /// Inserts new page objects in front of page `at`.
+    pub fn insert_pages(&self, at: usize, pages: &[Obj]) -> Result<()> {
+        let raw: Vec<_> = pages.iter().map(|p| p.raw()).collect();
+        check(unsafe { ffi::kk_insert_pages(ctx(), self.raw(), at as i32, raw.as_ptr(), raw.len() as i32) })
+    }
+
+    /// Copies pages of another document in front of page `at`, with their links, form fields, layers and
+    /// bookmarks; the bookmarks come under a heading called `title`. With `base` (from
+    /// [`Document::attach_file`]) the contents stay in the source file until this document is saved.
+    pub fn copy_pages(
+        &self,
+        at: usize,
+        from: &Document,
+        base: Option<i64>,
+        pages: &[usize],
+        title: &str,
+    ) -> Result<()> {
+        let pages: Vec<i32> = pages.iter().map(|&p| p as i32).collect();
+        let title = cstring(title)?;
+        check(unsafe {
+            ffi::kk_copy_pages(
+                ctx(),
+                self.raw(),
+                at as i32,
+                from.raw(),
+                base.unwrap_or(0),
+                pages.as_ptr(),
+                pages.len() as i32,
+                title.as_ptr(),
+            )
+        })
+    }
+
+    /// Makes another file readable through this document, for [`Document::copy_pages`]. With `lock` other
+    /// programs cannot change that file while it is needed. `None`: not possible in this document.
+    pub fn attach_file(&self, path: &Path, lock: bool) -> Result<Option<i64>> {
+        let mut base = 0;
+        check(unsafe { ffi::kk_attach_file(ctx(), self.raw(), wide(path).as_ptr(), lock as i32, &mut base) })?;
+        Ok((base > 0).then_some(base))
+    }
+
+    /// Whether the contents of some pages still have to be read from other files.
+    pub fn has_attached_files(&self) -> bool {
+        unsafe { ffi::kk_has_attached_files(ctx(), self.raw()) != 0 }
+    }
+
+    /// Makes sure a complete save does not keep deleted pages that something still refers to. Only for
+    /// copies that are about to be saved.
+    pub fn forget_removed_pages(&self) -> Result<()> {
+        check(unsafe { ffi::kk_forget_removed_pages(ctx(), self.raw()) })
+    }
+
+    /// Adds a picture file as an image object.
+    pub fn add_image(&self, data: &[u8]) -> Result<(Obj<'_>, ImageInfo)> {
+        let mut info = ImageInfo::default();
+        let image = Obj::fetch(|out| unsafe {
+            ffi::kk_add_image(ctx(), self.raw(), data.as_ptr(), data.len(), out, &mut info)
+        })?;
+        Ok((image, info))
+    }
+
     // ---- saving and history ----
 
     /// Whether the document differs from the file on disk. Undoing everything gives `false` again.
@@ -317,27 +415,50 @@ impl Document {
     /// Appends the changes to the file the document was opened from and returns the number of added
     /// bytes. Undo keeps working across saves. A failed save leaves the file as it was.
     pub fn save_changes(&self, path: &Path, progress: Option<&SaveProgress>) -> Result<u64> {
-        let path = wide(path);
-        self.write_changes(path.as_ptr(), null_mut(), progress)
+        let written = self.write_changes(Some(path), false, null_mut(), progress)?;
+        if self.has_attached_files() && written > 0 {
+            // The inserted pages are in this file now: let go of the files they came from. If that fails,
+            // they simply stay in use.
+            let saved = Self::open(path)?;
+            unsafe { ffi::kk_release_attached_files(ctx(), self.raw(), saved.raw()) };
+        }
+        Ok(written)
     }
 
-    /// The bytes [`Document::save_changes`] would append, without touching the file.
-    pub fn changes(&self) -> Result<Vec<u8>> {
+    /// What [`Document::save_changes`] would append, for [`Document::open_with_changes`]. The changes go to
+    /// `spare` when they may be large: that is when pages of other files were inserted.
+    pub fn changes(&self, spare: &Path, progress: Option<&SaveProgress>) -> Result<Changes> {
+        if self.has_attached_files() {
+            self.write_changes(Some(spare), true, null_mut(), progress)?;
+            return Ok(Changes::File(spare.to_owned()));
+        }
         let mut bytes = ffi::kk_bytes::default();
-        self.write_changes(null(), &mut bytes, None)?;
-        Ok(take_bytes(bytes))
+        self.write_changes(None, false, &mut bytes, progress)?;
+        Ok(Changes::Memory(take_bytes(bytes)))
     }
 
     fn write_changes(
         &self,
-        path: *const u16,
+        path: Option<&Path>,
+        separate: bool,
         memory: *mut ffi::kk_bytes,
         progress: Option<&SaveProgress>,
     ) -> Result<u64> {
+        let path = path.map(wide);
+        let path = path.as_ref().map_or(null(), |p| p.as_ptr());
         let progress = progress.map_or(null(), |p| p as *const SaveProgress);
         let mut written = 0;
         check(unsafe {
-            ffi::kk_save_changes(ctx(), self.raw(), self.disk.as_ptr(), path, memory, progress, &mut written)
+            ffi::kk_save_changes(
+                ctx(),
+                self.raw(),
+                self.disk.as_ptr(),
+                path,
+                separate as i32,
+                memory,
+                progress,
+                &mut written,
+            )
         })?;
         Ok(written.max(0) as u64)
     }

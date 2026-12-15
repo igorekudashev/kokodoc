@@ -211,7 +211,7 @@ fn read_face(file: &mut File, path: &Path, offset: u64, index: u32) -> Option<Fa
     let count = be16(&header, 4) as usize;
     let directory = read_at(file, offset + 12, count * 16)?;
     let mut table = |tag: &[u8; 4], limit: usize| -> Option<Vec<u8>> {
-        let record = directory.chunks_exact(16).find(|r| &r[..4] == tag)?;
+        let record = directory.as_chunks::<16>().0.iter().find(|r| &r[..4] == tag)?;
         read_at(file, u64::from(be32(record, 8)), (be32(record, 12) as usize).min(limit))
     };
 
@@ -259,7 +259,7 @@ fn parse_names(table: &[u8]) -> HashMap<u16, String> {
             continue;
         }
         let Some(raw) = table.get(storage + start..storage + start + len) else { continue };
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw.as_chunks().0.iter().map(|c| u16::from_be_bytes(*c)).collect();
         let english = language == 0x409;
         let entry = names.entry(id).or_insert_with(|| (false, String::new()));
         if entry.1.is_empty() || (english && !entry.0) {

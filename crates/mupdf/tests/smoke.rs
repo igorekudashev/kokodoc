@@ -61,5 +61,5 @@ fn fonts_decode_and_encode() {
 fn errors_are_reported() {
     let error = Document::open(std::path::Path::new(r"C:\no\such\file.pdf")).err().unwrap();
     assert!(error.message.contains("cannot open file"), "{error}");
-    assert!(Document::open_memory(b"this is not a pdf").is_err());
+    assert!(Document::open_memory(b"this is not a pdf".to_vec().into()).is_err());
 }

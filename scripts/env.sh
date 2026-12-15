@@ -9,5 +9,5 @@ for _koko_dir in "$KOKO_RUST_BIN" "$_koko_root/.tools/rustup/$_koko_tc" "/c/dev/
         break
     fi
 done
-command -v cargo >/dev/null || echo "Rust toolchain not found: run scripts/setup.ps1 or set KOKO_RUST_BIN" >&2
+command -v cargo >/dev/null || echo "Rust toolchain not found: install Rust (rustup.rs) and set KOKO_RUST_BIN to the folder with cargo.exe" >&2
 unset _koko_root _koko_tc _koko_dir

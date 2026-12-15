@@ -1,0 +1,438 @@
+//! The document thread: carries out commands one after the other and keeps the history of changes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, Result};
+
+use crate::edits::{self, Edit, Insertion, NewFile, PasswordNeeded};
+use crate::pages::{FileId, PageEntry, PageId, PageKey, PageSource, PageTable};
+use crate::readers::{Contents, Source};
+use crate::save::TempFile;
+use crate::session::{Action, Command, Notice, Phase, Shared};
+
+/// One step of the history. MuPDF keeps the old objects; this is the same for the list of pages. Undoing and
+/// redoing both exchange the contents of the step with the present state.
+struct Step {
+    action: Action,
+    pages: OldPages,
+}
+
+enum OldPages {
+    /// Some pages looked different.
+    Some(Vec<(usize, PageEntry)>),
+    /// Pages came, went or moved.
+    All(Vec<PageEntry>),
+}
+
+impl OldPages {
+    fn new(old: Vec<PageEntry>, new: &[PageEntry]) -> Self {
+        if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id) {
+            Self::Some(old.into_iter().enumerate().filter(|(i, e)| e.key != new[*i].key).collect())
+        } else {
+            Self::All(old)
+        }
+    }
+
+    fn exchange(&mut self, pages: &mut Vec<PageEntry>) {
+        match self {
+            Self::All(old) => std::mem::swap(old, pages),
+            Self::Some(old) => old.iter_mut().for_each(|(i, e)| std::mem::swap(e, &mut pages[*i])),
+        }
+    }
+}
+
+pub(crate) struct Actor {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) doc: Document,
+    /// The file `doc` reads from; `None` for a new document. Not the user's file if that one is damaged.
+    pub(crate) base: Option<Source>,
+    /// The base is a temporary file, deleted at the end.
+    pub(crate) base_file: Option<TempFile>,
+    /// The user's file.
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) password: Option<String>,
+    pub(crate) pages: PageTable,
+    /// Where pages with a certain appearance can be read by other threads.
+    pub(crate) sources: HashMap<PageKey, PageSource>,
+    steps: Vec<Step>,
+    position: usize,
+    /// Position in the history that corresponds to the file on disk.
+    saved_at: Option<usize>,
+    /// A copy of the document is being written by another thread.
+    pub(crate) writing: bool,
+}
+
+const FIRST_MEASURED: usize = 64;
+
+impl Actor {
+    pub(crate) fn run(shared: Arc<Shared>, commands: &Receiver<Command>, path: Option<PathBuf>, files: Vec<PathBuf>) {
+        let started = match &path {
+            Some(path) => Self::open(&shared, commands, path),
+            None => Self::create(&shared, commands, files),
+        };
+        let mut actor = match started {
+            Ok(Some(actor)) => actor,
+            Ok(None) => return,
+            Err(e) => return shared.update(|s| s.phase = Phase::Failed(e.message)),
+        };
+        while let Ok(command) = commands.recv() {
+            if matches!(command, Command::Close) {
+                break;
+            }
+            actor.execute(command);
+        }
+    }
+
+    fn execute(&mut self, command: Command) {
+        match command {
+            Command::Close | Command::Password(_) => {}
+            Command::List(page) => {
+                let list = match self.pages.index_of(page) {
+                    Some(index) => self.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None),
+                    None => Err(Error::new("the page no longer exists")),
+                };
+                self.shared.renderer().finish_list(self.shared.id, page, list);
+                self.shared.wake();
+            }
+            Command::Read(task) => task(&self.doc, &self.pages),
+            Command::Written(action, path, result) => self.written(action, path, result),
+            // While a copy is being written, the document has to stay as it is.
+            _ if self.writing => {}
+            Command::Edit(edit) => self.edit(edit),
+            Command::Undo => self.travel(false),
+            Command::Redo => self.travel(true),
+            Command::Save => self.save(),
+            Command::SaveAs(path) => self.save_as(path),
+            Command::Extract(pages, path) => self.extract(&pages, path),
+        }
+    }
+
+    // ---- opening ----
+
+    fn new(shared: &Arc<Shared>, doc: Document, base: Option<Source>, path: Option<PathBuf>) -> Self {
+        Self {
+            shared: shared.clone(),
+            doc,
+            password: base.as_ref().and_then(|b| b.password.clone()),
+            base,
+            base_file: None,
+            path,
+            pages: PageTable::default(),
+            sources: HashMap::new(),
+            steps: Vec::new(),
+            position: 0,
+            saved_at: Some(0),
+            writing: false,
+        }
+    }
+
+    /// Opens a file and publishes its pages. `None`: the user gave up.
+    fn open(shared: &Arc<Shared>, commands: &Receiver<Command>, path: &Path) -> Result<Option<Self>> {
+        let source = Source { contents: Contents::File(path.to_owned()), password: None };
+        let Some((doc, source)) = open_with_password(shared, commands, source, path)? else { return Ok(None) };
+        let count = doc.page_count()?;
+        if count == 0 {
+            return Err(Error::new("the document has no pages"));
+        }
+        doc.enable_journal()?;
+        let mut actor = Self::new(shared, doc, Some(source), Some(path.to_owned()));
+        let info = actor.doc.info()?;
+
+        // The first pages are measured at once; until the rest is done they are assumed to be similar.
+        let first = actor.doc.page_infos(0, count.min(FIRST_MEASURED))?;
+        let guess = |i: usize| {
+            let known = first.get(i);
+            PageEntry { measured: known.is_some(), ..PageEntry::new(known.unwrap_or(&first[0])) }
+        };
+        actor.pages.entries = (0..count).map(guess).collect();
+        shared.update(|s| {
+            s.info = info;
+            s.needs_name = !info.can_save_incrementally;
+        });
+        actor.use_file(&info);
+        shared.update(|s| s.phase = Phase::Ready);
+        let outline = actor.doc.outline().unwrap_or_default();
+        let signed = is_signed(&actor.doc).unwrap_or(false);
+        shared.update(|s| {
+            s.outline = Arc::new(outline);
+            s.signed = signed;
+        });
+        actor.measure(FIRST_MEASURED.min(count));
+        Ok(Some(actor))
+    }
+
+    /// Reads the sizes of the remaining pages in chunks, so that a huge document is usable immediately.
+    fn measure(&mut self, mut from: usize) {
+        let count = self.pages.len();
+        while from < count {
+            let chunk = (count / 16).clamp(512, 8192).min(count - from);
+            let Ok(infos) = self.doc.page_infos(from, chunk) else { return };
+            for (entry, info) in self.pages.entries[from..].iter_mut().zip(&infos) {
+                entry.set_info(info);
+            }
+            from += chunk;
+            self.publish(false);
+        }
+    }
+
+    /// Puts a new document together.
+    fn create(shared: &Arc<Shared>, commands: &Receiver<Command>, files: Vec<PathBuf>) -> Result<Option<Self>> {
+        let mut actor = Self::new(shared, Document::create()?, None, None);
+        let mut insertion =
+            Insertion { files: files.into_iter().map(|path| NewFile { path, password: None }).collect(), before: None };
+        let mut added = Vec::new();
+        loop {
+            // The history starts with the complete document, so this is not recorded.
+            match edits::insert_files(&actor.doc, &mut actor.pages.entries, &insertion, &mut added)? {
+                None => break,
+                Some(PasswordNeeded { file, wrong }) => {
+                    actor.doc = Document::create()?;
+                    actor.pages.entries.clear();
+                    added.clear();
+                    shared.update(|s| {
+                        s.phase = Phase::NeedsPassword { file: insertion.files[file].path.clone(), wrong };
+                    });
+                    let Some(password) = next_password(commands) else { return Ok(None) };
+                    insertion.files[file].password = Some(password);
+                }
+            }
+        }
+        if actor.pages.is_empty() {
+            return Err(Error::new("the document has no pages"));
+        }
+        actor.use_added(added);
+        actor.saved_at = None;
+        actor.doc.enable_journal()?;
+        let info = actor.doc.info()?;
+        shared.update(|s| {
+            s.info = info;
+            s.phase = Phase::Ready;
+        });
+        actor.publish(true);
+        Ok(Some(actor))
+    }
+
+    /// Lets other threads read the pages from the file on disk, which has the same pages as the document.
+    /// Files that were in use before are closed.
+    pub(crate) fn use_file(&mut self, info: &DocInfo) {
+        let Some(base) = &self.base else { return };
+        let file = FileId::new();
+        let threads = self.shared.renderer().threads();
+        self.shared.readers.add(file, base.clone(), info.object_count, threads);
+        let page = |(i, e): (usize, &PageEntry)| (e.key, PageSource { file, index: i as u32 });
+        self.sources = self.pages.entries.iter().enumerate().map(page).collect();
+        let ids = self.pages.entries.iter().map(|e| e.id).collect();
+        *self.shared.origins.lock().unwrap() = HashMap::from([(file, Arc::new(ids))]);
+        self.publish(false);
+        self.shared.readers.keep_only(Some(file));
+    }
+
+    /// Lets other threads read inserted pages from the files they came from.
+    fn use_added(&mut self, added: Vec<edits::Added>) {
+        let threads = self.shared.renderer().threads();
+        for file in added {
+            let id = FileId::new();
+            self.shared.readers.add(id, file.source, file.objects, threads);
+            let source = |(i, key): (usize, &PageKey)| (*key, PageSource { file: id, index: i as u32 });
+            self.sources.extend(file.keys.iter().enumerate().map(source));
+            self.shared.origins.lock().unwrap().insert(id, Arc::new(file.ids));
+        }
+    }
+
+    // ---- history ----
+
+    /// Shows the present state to everybody.
+    pub(crate) fn publish(&mut self, with_outline: bool) {
+        for entry in &mut self.pages.entries {
+            entry.source = self.sources.get(&entry.key).copied();
+        }
+        let outline = with_outline.then(|| Arc::new(self.doc.outline().unwrap_or_default()));
+        let pages = Arc::new(self.pages.clone());
+        let modified = self.is_modified();
+        let undo = self.position.checked_sub(1).map(|i| self.steps[i].action);
+        let redo = self.steps.get(self.position).map(|s| s.action);
+        self.shared.update(|s| {
+            s.pages = pages;
+            s.revision += 1;
+            s.modified = modified;
+            (s.undo, s.redo) = (undo, redo);
+            if let Some(outline) = outline {
+                s.outline = outline;
+            }
+        });
+    }
+
+    pub(crate) fn fail(&self, action: Action, error: Error) {
+        self.shared.notify(Notice::Failed(action, error.message));
+    }
+
+    fn edit(&mut self, edit: Edit) {
+        let action = edit.action();
+        match edit {
+            Edit::Delete(pages) => self.change(action, |doc, entries| edits::delete(doc, entries, &pages)),
+            Edit::Rotate { pages, quarters } => {
+                self.change(action, |doc, entries| edits::rotate(doc, entries, &pages, quarters))
+            }
+            Edit::Move { pages, before } => {
+                self.change(action, |doc, entries| edits::move_pages(doc, entries, &pages, before))
+            }
+            Edit::Blank { before } => {
+                self.change(action, |doc, entries| edits::insert_blank(doc, entries, before));
+                self.announce_new();
+            }
+            Edit::Files(insertion) => {
+                let mut added = Vec::new();
+                let mut question = None;
+                let result = self.try_change(action, |doc, entries| {
+                    question = edits::insert_files(doc, entries, &insertion, &mut added)?;
+                    // An error takes back what was inserted so far.
+                    if question.is_some() { Err(Error::new("a password is needed")) } else { Ok(()) }
+                });
+                match (question, result) {
+                    (Some(PasswordNeeded { file, wrong }), _) => {
+                        self.shared.notify(Notice::PasswordNeeded { insertion, file, wrong });
+                    }
+                    (None, Err(e)) => self.fail(action, e),
+                    (None, Ok(())) => {
+                        self.use_added(added);
+                        self.publish(false);
+                        self.announce_new();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tells the interface which pages the last step has brought.
+    fn announce_new(&self) {
+        let Some(Step { pages: OldPages::All(old), .. }) = self.position.checked_sub(1).map(|i| &self.steps[i]) else {
+            return;
+        };
+        let known: std::collections::HashSet<PageId> = old.iter().map(|e| e.id).collect();
+        let mut new = self.pages.entries.iter().filter(|e| !known.contains(&e.id));
+        if let Some(first) = new.next() {
+            self.shared.notify(Notice::Inserted(first.id, 1 + new.count()));
+        }
+    }
+
+    /// Makes one undoable step.
+    fn change(&mut self, action: Action, f: impl FnOnce(&Document, &mut Vec<PageEntry>) -> Result<()>) {
+        if let Err(e) = self.try_change(action, f) {
+            self.fail(action, e);
+        }
+    }
+
+    fn try_change(
+        &mut self,
+        action: Action,
+        f: impl FnOnce(&Document, &mut Vec<PageEntry>) -> Result<()>,
+    ) -> Result<()> {
+        self.prepare()?;
+        let mut entries = self.pages.entries.clone();
+        let before = self.doc.undo_state()?.0;
+        self.doc.operation(&format!("{action:?}"), |doc| f(doc, &mut entries))?;
+        if self.doc.undo_state()?.0 == before {
+            return Ok(()); // nothing to change
+        }
+        self.steps.truncate(self.position);
+        self.saved_at = self.saved_at.filter(|&at| at <= self.position);
+        let old = std::mem::replace(&mut self.pages.entries, entries);
+        if action == Action::RotatePages {
+            let mut texts = self.shared.text_index.lock().unwrap();
+            old.iter()
+                .zip(&self.pages.entries)
+                .filter(|(a, b)| a.key != b.key)
+                .for_each(|(a, b)| texts.copy(a.key, b.key));
+        }
+        let pages = OldPages::new(old, &self.pages.entries);
+        let structural = matches!(pages, OldPages::All(_));
+        self.steps.push(Step { action, pages });
+        self.position += 1;
+        self.publish(structural);
+        Ok(())
+    }
+
+    fn travel(&mut self, forward: bool) {
+        let at = if forward { self.position } else { self.position.wrapping_sub(1) };
+        let Some(step) = self.steps.get_mut(at) else { return };
+        if let Err(e) = if forward { self.doc.redo() } else { self.doc.undo() } {
+            let action = step.action;
+            return self.fail(action, e);
+        }
+        step.pages.exchange(&mut self.pages.entries);
+        let structural = matches!(step.pages, OldPages::All(_));
+        self.position = if forward { self.position + 1 } else { at };
+        self.publish(structural);
+    }
+
+    pub(crate) fn is_modified(&self) -> bool {
+        self.saved_at != Some(self.position)
+    }
+
+    /// The file on disk now is what is in memory.
+    pub(crate) fn mark_saved(&mut self) {
+        self.saved_at = Some(self.position);
+    }
+
+    /// Starts a new history.
+    pub(crate) fn forget_history(&mut self) {
+        self.steps.clear();
+        self.position = 0;
+        self.saved_at = Some(0);
+    }
+}
+
+fn next_password(commands: &Receiver<Command>) -> Option<String> {
+    loop {
+        match commands.recv() {
+            Ok(Command::Password(password)) => return Some(password),
+            Ok(Command::Close) | Err(_) => return None,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Opens a file, asking for a password as often as necessary. `None`: the user gave up.
+fn open_with_password(
+    shared: &Shared,
+    commands: &Receiver<Command>,
+    mut source: Source,
+    path: &Path,
+) -> Result<Option<(Document, Source)>> {
+    let Contents::File(file) = &source.contents else { unreachable!("documents are opened from files") };
+    let doc = Document::open(file)?;
+    let mut wrong = false;
+    while doc.needs_password() {
+        shared.update(|s| s.phase = Phase::NeedsPassword { file: path.to_owned(), wrong });
+        let Some(password) = next_password(commands) else { return Ok(None) };
+        if doc.authenticate(&password)? {
+            source.password = Some(password);
+            break;
+        }
+        wrong = true;
+    }
+    Ok(Some((doc, source)))
+}
+
+/// Whether somebody has signed the document.
+fn is_signed(doc: &Document) -> Result<bool> {
+    fn signed_below(fields: &Obj, depth: usize, budget: &mut usize) -> bool {
+        fields.items().iter().any(|field| {
+            if *budget == 0 || depth > 16 {
+                return false;
+            }
+            *budget -= 1;
+            let is_signature = field.get_inheritable("FT").is_some_and(|t| t.is_name("Sig"));
+            is_signature && field.get("V").is_some_and(|v| v.is_dict())
+                || field.get("Kids").is_some_and(|kids| signed_below(&kids, depth + 1, budget))
+        })
+    }
+    let form = doc.trailer()?.get("Root").and_then(|r| r.get("AcroForm"));
+    let Some(form) = form else { return Ok(false) };
+    let mut budget = 20_000;
+    Ok(form.get("SigFlags").and_then(|f| f.as_int()).unwrap_or(0) & 1 != 0
+        && form.get("Fields").is_some_and(|fields| signed_below(&fields, 0, &mut budget)))
+}

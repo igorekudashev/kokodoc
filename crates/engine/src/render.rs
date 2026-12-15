@@ -14,7 +14,7 @@ use koko_mupdf::{Cookie, DisplayList, LIST_ANNOTS, LIST_WIDGETS, ListStats, Matr
 
 use crate::limits::limits;
 use crate::pages::PageKey;
-use crate::session::Shared;
+use crate::session::{Command, Shared};
 
 /// A rectangle of a page at a certain scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -358,20 +358,19 @@ fn worker(queue: &Queue) {
                 queue.changed.notify_all();
             }
             Work::Interpret(shared, page) => {
-                match shared.page_source(page) {
-                    Some(index) => {
-                        let list =
-                            shared.readers.with(|doc| doc.page_list(index as usize, LIST_ANNOTS | LIST_WIDGETS, None));
-                        let mut state = queue.state.lock().unwrap();
-                        if let Err(e) = &list {
-                            state.failures.insert(page, e.message.clone());
-                        }
-                        if let Some(lists) = state.lists.get_mut(&shared.id) {
-                            lists.insert(page, list);
+                let list = shared.page_source(page).and_then(|source| {
+                    let flags = LIST_ANNOTS | LIST_WIDGETS;
+                    shared.readers.with(source.file, |doc| doc.page_list(source.index as usize, flags, None))
+                });
+                match list {
+                    Some(Ok(list)) => {
+                        if let Some(lists) = queue.state.lock().unwrap().lists.get_mut(&shared.id) {
+                            lists.insert(page, Ok(list));
                         }
                     }
-                    // Only the document thread knows pages with unsaved changes; it calls finish_list().
-                    None => shared.request_list(page),
+                    // Only the document thread knows pages with unsaved changes; it calls finish_list(). It
+                    // also has the last word about pages that cannot be read.
+                    _ => shared.send(Command::List(page)),
                 }
                 (queue.wake)();
                 queue.changed.notify_all();

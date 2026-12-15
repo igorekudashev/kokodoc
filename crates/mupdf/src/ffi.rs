@@ -80,7 +80,19 @@ pub struct kk_save_options {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct kk_image_info {
+    /// Pixels as stored in the file.
+    pub width: c_int,
+    pub height: c_int,
+    pub xres: c_int,
+    pub yres: c_int,
+    /// Turns the stored picture upright; unit square, y down.
+    pub orientation: Matrix,
+}
+
+#[repr(C)]
+#[derive(Debug, Default)]
 pub struct kk_save_progress {
     pub written: std::sync::atomic::AtomicI64,
     pub cancel: std::sync::atomic::AtomicI32,
@@ -222,10 +234,19 @@ unsafe extern "C" {
     pub fn kk_clone_context(ctx: Ctx) -> Ctx;
     pub fn kk_drop_context(ctx: Ctx);
     pub fn kk_shrink_store(ctx: Ctx, percent: c_uint);
-    pub fn kk_open(ctx: Ctx, path: *const u16, file_len: i64, tail: *const u8, tail_len: usize, out: *mut Doc)
-    -> c_int;
+    pub fn kk_open(
+        ctx: Ctx,
+        path: *const u16,
+        file_len: i64,
+        tail: *const u8,
+        tail_len: usize,
+        tail_path: *const u16,
+        out: *mut Doc,
+    ) -> c_int;
+    pub fn kk_attach_file(ctx: Ctx, doc: Doc, path: *const u16, lock: c_int, base: *mut i64) -> c_int;
+    pub fn kk_release_attached_files(ctx: Ctx, doc: Doc, saved: Doc) -> c_int;
+    pub fn kk_has_attached_files(ctx: Ctx, doc: Doc) -> c_int;
     pub fn kk_open_memory(ctx: Ctx, data: *const u8, len: usize, out: *mut Doc) -> c_int;
-    pub fn kk_create(ctx: Ctx, out: *mut Doc) -> c_int;
     pub fn kk_drop_document(ctx: Ctx, doc: Doc);
     pub fn kk_minimize(ctx: Ctx, doc: Doc);
     pub fn kk_needs_password(ctx: Ctx, doc: Doc) -> c_int;
@@ -257,6 +278,7 @@ unsafe extern "C" {
         doc: Doc,
         disk: *mut kk_disk_state,
         path: *const u16,
+        separate: c_int,
         memory: *mut kk_bytes,
         progress: *const kk_save_progress,
         written: *mut i64,
@@ -340,6 +362,30 @@ unsafe extern "C" {
         out: *mut Obj,
     ) -> c_int;
     pub fn kk_update_stream(ctx: Ctx, doc: Doc, obj: Obj, data: *const u8, len: usize, compressed: c_int) -> c_int;
+
+    // kk_pages.c, kk_graft.c
+    pub fn kk_remove_pages(ctx: Ctx, doc: Doc, marked: *const u8, count: c_int) -> c_int;
+    pub fn kk_move_pages(ctx: Ctx, doc: Doc, marked: *const u8, count: c_int, before: c_int) -> c_int;
+    pub fn kk_insert_pages(ctx: Ctx, doc: Doc, at: c_int, pages: *const Obj, n: c_int) -> c_int;
+    pub fn kk_copy_pages(
+        ctx: Ctx,
+        dst: Doc,
+        at: c_int,
+        src: Doc,
+        base: i64,
+        pages: *const c_int,
+        n: c_int,
+        title: *const c_char,
+    ) -> c_int;
+    pub fn kk_forget_removed_pages(ctx: Ctx, doc: Doc) -> c_int;
+    pub fn kk_add_image(
+        ctx: Ctx,
+        doc: Doc,
+        data: *const u8,
+        len: usize,
+        out: *mut Obj,
+        info: *mut kk_image_info,
+    ) -> c_int;
 
     // kk_fonts.c
     pub fn kk_font_load(ctx: Ctx, doc: Doc, dict: Obj, resources: Obj, out: *mut Font) -> c_int;

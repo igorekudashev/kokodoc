@@ -9,7 +9,7 @@
 //! settle                      wait until everything is drawn
 //! shot out/first.png          save a screenshot
 //! click 100 200               also: rclick, dclick, tclick, move, press, release
-//! click "Открыть файл"        by accessible name (a part of it is enough)
+//! click "Открыть файл"        by accessible name; a part of it is enough
 //! drag 100 200 300 260
 //! wheel 0 -300                scroll; `zoom 1.2` is Ctrl+wheel
 //! key Ctrl+F                  names as in egui::Key
@@ -20,6 +20,10 @@
 //! browse 1 100 1              go through pages: from, to, step
 //! memory                      print the memory used by the program
 //! hits                        print the number of search results
+//! answer FILE...              the next file dialog answers with these files instead of appearing
+//! drop FILE... 100 200        files are dropped at this place; `hover` only holds them there
+//! status                      print what the program knows about the document
+//! quit                        close the window like with its cross; prints whether the program agrees
 //! echo text                   print a text
 //! time                        print how long the last `open`, `page` or `settle` took
 //! ```
@@ -77,6 +81,46 @@ fn main() {
                 harness.state_mut().go_to_page(n.parse().unwrap());
                 last = settle(&mut harness);
             }
+            ["answer", ref files @ ..] => {
+                harness.state_mut().prepare_answer(files.iter().map(PathBuf::from).collect());
+            }
+            [what @ ("drop" | "hover"), ref files @ .., x, y] => {
+                harness.event(Event::PointerMoved(point(x, y)));
+                let input = harness.input_mut();
+                input.hovered_files.clear();
+                for file in files {
+                    if what == "drop" {
+                        input.dropped_files.push(std::sync::Arc::new(Dropped(file.into())));
+                    } else {
+                        input.hovered_files.push(egui::HoveredFile { path: Some(file.into()), ..Default::default() });
+                    }
+                }
+                harness.run_steps(2);
+            }
+            ["quit"] => {
+                let viewport = harness.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default();
+                viewport.events.push(egui::ViewportEvent::Close);
+                harness.run_steps(1);
+                let output = harness.output().viewport_output.get(&egui::ViewportId::ROOT);
+                let stays = output.is_some_and(|v| v.commands.contains(&egui::ViewportCommand::CancelClose));
+                println!("{}", if stays { "the window stays open" } else { "the window closes" });
+            }
+            ["status"] => match harness.state().status() {
+                Some(s) => {
+                    let path = s.path.as_ref().and_then(|p| p.file_name()).unwrap_or_default().to_string_lossy();
+                    println!(
+                        "{:?} {path:?}: {} pages, modified {}, undo {:?}, redo {:?}, needs a name {}, signed {}",
+                        s.phase,
+                        s.pages.len(),
+                        s.modified,
+                        s.undo,
+                        s.redo,
+                        s.needs_name,
+                        s.signed
+                    );
+                }
+                None => println!("no document"),
+            },
             ["hits"] => println!("{} results", harness.state().hit_count()),
             ["memory"] => {
                 let query = format!("(Get-Process -Id {}).PrivateMemorySize64 / 1MB", std::process::id());
@@ -181,6 +225,18 @@ fn main() {
     }
 }
 
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 /// Splits a line into words; quotes keep words together.
 fn split(line: &str) -> Vec<String> {
     let mut words = Vec::new();
@@ -214,7 +270,9 @@ fn locate(harness: &Harness<App>, place: &[&str]) -> Pos2 {
     match place {
         [x, y] if x.parse::<f32>().is_ok() => point(x, y),
         [name] => {
-            let nodes: Vec<_> = harness.get_all_by_label_contains(name).collect();
+            // An exact name wins over one that only contains the text.
+            let exact: Vec<_> = harness.query_all_by_label(name).collect();
+            let nodes = if exact.is_empty() { harness.query_all_by_label_contains(name).collect() } else { exact };
             assert!(!nodes.is_empty(), "nothing is called {name:?}");
             nodes[0].rect().center()
         }

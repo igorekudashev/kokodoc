@@ -1,6 +1,6 @@
 """Generates large test files into testdata/generated/heavy (not stored in git).
 
-Usage: .tools\\venv\\Scripts\\python.exe scripts\\make_testdata.py [book] [scans] [formats] [drawing] [huge]
+Usage: .tools\\venv\\Scripts\\python.exe scripts\\make_testdata.py [book] [scans] [formats] [drawing] [special] [huge]
 Without arguments everything except "huge" is created; "huge" makes two files of more than 4 GB.
 """
 import io
@@ -254,7 +254,49 @@ def make_drawing(lines=350_000):
     writer.finish(1)
 
 
-MAKERS = {'book': make_book, 'scans': make_scans, 'formats': make_formats, 'drawing': make_drawing, 'huge': make_huge}
+def text_page(pdf, text, extra=''):
+    """A new page with one line of text; returns it."""
+    page = pdf.add_blank_page(page_size=(595, 842))
+    page.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica)))
+    page.Contents = pdf.make_stream(f'BT /F1 20 Tf 72 760 Td ({text}) Tj ET {extra}'.encode('cp1252'))
+    return page
+
+
+def make_special():
+    """Small files with unusual properties, in testdata/generated/special."""
+    out = OUT.parent / 'special'
+    out.mkdir(exist_ok=True)
+
+    # A signature field with a value (not a real signature: only its presence matters).
+    pdf = pikepdf.new()
+    page = text_page(pdf, 'Signed document')
+    field = pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Widget, FT=pikepdf.Name.Sig, T='Signature1', Rect=[72, 600, 272, 660],
+        F=132, P=page.obj, V=pdf.make_indirect(pikepdf.Dictionary(
+            Type=pikepdf.Name.Sig, Filter=pikepdf.Name('/Adobe.PPKLite'), SubFilter=pikepdf.Name('/adbe.pkcs7.detached'),
+            ByteRange=[0, 100, 200, 300], Contents=b'\\0' * 64))))
+    page.Annots = pikepdf.Array([field])
+    pdf.Root.AcroForm = pdf.make_indirect(pikepdf.Dictionary(Fields=[field], SigFlags=3))
+    pdf.save(out / 'signed.pdf')
+
+    # Opens only with the password "123".
+    pdf = pikepdf.new()
+    for number in range(3):
+        text_page(pdf, f'Protected page {number + 1}')
+    pdf.save(out / 'password.pdf', encryption=pikepdf.Encryption(user='123', owner='owner', R=6))
+
+    # Two layers, the second one is switched off.
+    pdf = pikepdf.new()
+    page = text_page(pdf, 'Two layers', '/OC /A BDC 0 0 1 rg 72 500 200 100 re f EMC /OC /B BDC 1 0 0 rg 300 500 200 100 re f EMC')
+    layers = [pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.OCG, Name=name)) for name in ('Shown', 'Hidden')]
+    page.Resources.Properties = pikepdf.Dictionary(A=layers[0], B=layers[1])
+    pdf.Root.OCProperties = pikepdf.Dictionary(OCGs=layers, D=pikepdf.Dictionary(Order=layers, OFF=[layers[1]]))
+    pdf.save(out / 'layers.pdf')
+
+
+MAKERS = {'book': make_book, 'scans': make_scans, 'formats': make_formats, 'drawing': make_drawing, 'special': make_special,
+          'huge': make_huge}
 
 if __name__ == '__main__':
     OUT.mkdir(parents=True, exist_ok=True)

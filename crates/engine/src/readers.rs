@@ -1,13 +1,18 @@
-//! Extra read-only copies of an open file.
+//! Extra read-only copies of open files.
 //!
 //! MuPDF allows one thread at a time inside a document. To interpret many pages at once, every worker
 //! borrows its own copy opened from the same file. Fonts and decoded images are still shared between the
-//! copies through MuPDF's store.
+//! copies through MuPDF's store. Besides the document itself, files whose pages were inserted can be read in
+//! this way until the document is saved.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use koko_mupdf::{Document, Error, Result};
+
+use crate::edits::WRONG_PASSWORD;
+use crate::pages::FileId;
 
 /// Memory that the object tables of all copies may take.
 const TABLE_BUDGET: usize = 256 << 20;
@@ -17,111 +22,111 @@ const TABLE_ENTRY: usize = 44;
 const USES_BEFORE_REFRESH: u32 = 400;
 
 #[derive(Clone, Debug)]
+pub enum Contents {
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+#[derive(Clone, Debug)]
 pub struct Source {
-    pub path: PathBuf,
+    pub contents: Contents,
     pub password: Option<String>,
 }
 
+impl Source {
+    /// Opens the file, with the password if it needs one.
+    pub fn open(&self) -> Result<Document> {
+        let doc = match &self.contents {
+            Contents::File(path) => Document::open(path)?,
+            Contents::Memory(data) => Document::open_memory(data.clone())?,
+        };
+        if doc.needs_password() && !doc.authenticate(self.password.as_deref().unwrap_or_default())? {
+            return Err(Error::new(WRONG_PASSWORD));
+        }
+        Ok(doc)
+    }
+}
+
 struct Pool {
-    source: Option<Source>,
-    /// Changes when the file on disk is replaced; older copies are dropped instead of returned.
-    generation: u64,
+    source: Source,
     idle: Vec<(Document, u32)>,
     open: usize,
     limit: usize,
 }
 
+#[derive(Default)]
 pub struct Readers {
-    pool: Mutex<Pool>,
+    pools: Mutex<HashMap<FileId, Pool>>,
     returned: Condvar,
 }
 
 impl Readers {
-    pub fn new() -> Self {
-        Self {
-            pool: Mutex::new(Pool { source: None, generation: 0, idle: Vec::new(), open: 0, limit: 1 }),
-            returned: Condvar::new(),
-        }
+    /// Adds a file. `objects` is the size of its object table.
+    pub fn add(&self, file: FileId, source: Source, objects: usize, threads: usize) {
+        let limit = (TABLE_BUDGET / (objects.max(1) * TABLE_ENTRY)).clamp(1, threads.max(1));
+        self.pools.lock().unwrap().insert(file, Pool { source, idle: Vec::new(), open: 0, limit });
     }
 
-    /// Sets the file to read. `objects` is the size of its object table.
-    pub fn set_source(&self, source: Option<Source>, objects: usize, threads: usize) {
-        let mut pool = self.pool.lock().unwrap();
-        pool.source = source;
-        pool.generation += 1;
-        pool.open -= pool.idle.len();
-        pool.idle.clear();
-        pool.limit = (TABLE_BUDGET / (objects.max(1) * TABLE_ENTRY)).clamp(1, threads.max(1));
+    /// Closes all files except one. Copies that are in use at the moment are closed when they come back.
+    pub fn keep_only(&self, file: Option<FileId>) {
+        let mut pools = self.pools.lock().unwrap();
+        let closed: Vec<Pool> = pools.extract_if(|id, _| Some(*id) != file).map(|(_, pool)| pool).collect();
+        drop(pools);
+        // Closing documents takes a moment: not while others wait for the lock.
+        drop(closed);
         self.returned.notify_all();
     }
 
-    pub fn limit(&self) -> usize {
-        self.pool.lock().unwrap().limit
+    /// How many threads can read a file at the same time.
+    pub fn limit(&self, file: FileId) -> usize {
+        self.pools.lock().unwrap().get(&file).map_or(1, |p| p.limit)
     }
 
-    /// Runs `f` with a copy of the document, waiting for a free one if necessary.
-    pub fn with<T>(&self, f: impl FnOnce(&Document) -> Result<T>) -> Result<T> {
-        let mut pool = self.pool.lock().unwrap();
-        let (source, generation) = loop {
-            let Some(source) = pool.source.clone() else { return Err(Error::new("the file is closed")) };
+    /// Runs `f` with a copy of a file, waiting for a free one if necessary. `None`: the file is closed.
+    pub fn with<T>(&self, file: FileId, f: impl FnOnce(&Document) -> Result<T>) -> Option<Result<T>> {
+        let mut pools = self.pools.lock().unwrap();
+        let source = loop {
+            let pool = pools.get_mut(&file)?;
             if let Some((doc, uses)) = pool.idle.pop() {
-                let generation = pool.generation;
-                drop(pool);
+                drop(pools);
                 let result = f(&doc);
-                self.give_back(doc, uses + 1, generation);
-                return result;
+                self.give_back(file, doc, uses + 1);
+                return Some(result);
             }
             if pool.open < pool.limit {
                 pool.open += 1;
-                break (source, pool.generation);
+                break pool.source.clone();
             }
-            pool = self.returned.wait(pool).unwrap();
+            pools = self.returned.wait(pools).unwrap();
         };
-        drop(pool);
+        drop(pools);
 
-        let opened = Document::open(&source.path).and_then(|doc| {
-            if doc.needs_password() && !doc.authenticate(source.password.as_deref().unwrap_or_default())? {
-                return Err(Error::new("wrong password"));
-            }
-            Ok(doc)
-        });
-        match opened {
+        match source.open() {
             Ok(doc) => {
                 let result = f(&doc);
-                self.give_back(doc, 1, generation);
-                result
+                self.give_back(file, doc, 1);
+                Some(result)
             }
             Err(e) => {
-                let mut pool = self.pool.lock().unwrap();
-                pool.open = pool.open.saturating_sub(1);
-                drop(pool);
-                self.returned.notify_one();
-                Err(e)
+                if let Some(pool) = self.pools.lock().unwrap().get_mut(&file) {
+                    pool.open -= 1;
+                }
+                self.returned.notify_all();
+                Some(Err(e))
             }
         }
     }
 
-    fn give_back(&self, doc: Document, uses: u32, generation: u64) {
+    fn give_back(&self, file: FileId, doc: Document, uses: u32) {
         let uses = if uses >= USES_BEFORE_REFRESH {
             doc.minimize();
             0
         } else {
             uses
         };
-        let mut pool = self.pool.lock().unwrap();
-        if pool.generation == generation {
+        if let Some(pool) = self.pools.lock().unwrap().get_mut(&file) {
             pool.idle.push((doc, uses));
-        } else {
-            // The count was reset for idle copies only: this one was borrowed at that moment.
-            pool.open = pool.open.saturating_sub(1);
         }
-        drop(pool);
-        self.returned.notify_one();
-    }
-}
-
-impl Default for Readers {
-    fn default() -> Self {
-        Self::new()
+        self.returned.notify_all();
     }
 }

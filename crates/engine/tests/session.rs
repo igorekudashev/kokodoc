@@ -100,9 +100,9 @@ fn password_is_asked_until_it_fits() {
     let path = temp("session-password.pdf");
     book(&path, 3, Some("тайна"));
     let (_renderer, session) = open(&path);
-    wait("the question", || session.status().phase == Phase::NeedsPassword { wrong: false });
+    wait("the question", || session.status().phase == Phase::NeedsPassword { file: path.clone(), wrong: false });
     session.enter_password("неверно");
-    wait("the second question", || session.status().phase == Phase::NeedsPassword { wrong: true });
+    wait("the second question", || session.status().phase == Phase::NeedsPassword { file: path.clone(), wrong: true });
     session.enter_password("тайна");
     wait("opening", || session.status().phase == Phase::Ready);
     // The copies of the file used by other threads know the password as well.

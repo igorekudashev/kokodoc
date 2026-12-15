@@ -22,6 +22,7 @@ typedef struct
 	fz_buffer *memory;
 	int64_t pos;
 	kk_save_progress *progress;
+	int64_t shift; /* position 0 of the file corresponds to this offset of the document */
 } kk_writer;
 
 #define KK_WRITE_BUFFER (1 << 20)
@@ -41,8 +42,8 @@ static void kk_writer_write(fz_context *ctx, void *state, const void *data, size
 		DWORD part = n > 0x10000000 ? 0x10000000 : (DWORD)n;
 		DWORD done = 0;
 		OVERLAPPED at = { 0 };
-		at.Offset = (DWORD)(w->pos & 0xffffffff);
-		at.OffsetHigh = (DWORD)(w->pos >> 32);
+		at.Offset = (DWORD)((w->pos - w->shift) & 0xffffffff);
+		at.OffsetHigh = (DWORD)((w->pos - w->shift) >> 32);
 		if (w->progress && w->progress->cancel)
 			fz_throw(ctx, FZ_ERROR_ABORT, "saving was cancelled");
 		if (!WriteFile(w->file, p, part, &done, &at) || done == 0)
@@ -113,7 +114,7 @@ int kk_encrypt_aes256(void) { return PDF_ENCRYPT_AES_256; }
 int kk_save_full(fz_context *ctx, pdf_document *doc, const wchar_t *path, const kk_save_options *o, kk_save_progress *progress)
 {
 	pdf_write_options opts = pdf_default_write_options;
-	kk_writer w = { INVALID_HANDLE_VALUE, NULL, 0, progress };
+	kk_writer w = { INVALID_HANDLE_VALUE, NULL, 0, progress, 0 };
 
 	opts.do_garbage = o->garbage;
 	opts.do_compress = o->compress;
@@ -272,14 +273,14 @@ static int count_candidates(pdf_document *doc, const kk_disk_state *disk, int le
 }
 
 /*
- * Writes everything that differs from the file on disk, either to the end of that file (`path`) or to
- * memory (`memory`), leaving the document's own state untouched in the second case.
- * `written` receives the number of appended bytes: 0 when there was nothing to save.
+ * Writes everything that differs from the file on disk to the end of that file (`path`), to memory
+ * (`memory`) or to a new file of its own (`path` with `separate`). In the last two cases the document's own
+ * state stays untouched. `written` receives the number of bytes: 0 when there was nothing to save.
  */
-int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, const wchar_t *path, kk_bytes *memory, kk_save_progress *progress, int64_t *written)
+int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, const wchar_t *path, int separate, kk_bytes *memory, kk_save_progress *progress, int64_t *written)
 {
 	pdf_write_options opts = pdf_default_write_options;
-	kk_writer w = { INVALID_HANDLE_VALUE, NULL, 0, progress };
+	kk_writer w = { INVALID_HANDLE_VALUE, NULL, 0, progress, 0 };
 	pdf_journal *journal = doc->journal;
 	int64_t old_size = doc->file_size;
 	int64_t old_startxref = doc->startxref;
@@ -332,6 +333,11 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 		{
 			if (memory)
 				w.memory = fz_new_buffer(ctx, KK_WRITE_BUFFER);
+			else if (separate)
+			{
+				kk_writer_open(ctx, &w, path, CREATE_ALWAYS);
+				w.shift = old_size;
+			}
 			else
 			{
 				LARGE_INTEGER size;
@@ -377,7 +383,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 		{
 			LARGE_INTEGER at;
 			at.QuadPart = old_size;
-			if (w.pos > old_size && SetFilePointerEx(w.file, at, NULL, FILE_BEGIN))
+			if (!separate && w.pos > old_size && SetFilePointerEx(w.file, at, NULL, FILE_BEGIN))
 				SetEndOfFile(w.file);
 			CloseHandle(w.file);
 		}
@@ -388,7 +394,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 
 	if (w.file != INVALID_HANDLE_VALUE)
 		CloseHandle(w.file);
-	if (memory || !writing)
+	if (memory || separate || !writing)
 	{
 		doc->file_size = old_size;
 		doc->startxref = old_startxref;

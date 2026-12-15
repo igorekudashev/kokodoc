@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use koko_mupdf::Document;
 
-use crate::pages::PageTable;
+use crate::pages::{PageSource, PageTable};
 use crate::session::{Session, Shared};
 
 /// Pages per task. Tasks are short so that drawing can come in between.
@@ -32,23 +32,30 @@ impl Batch {
             return;
         }
         let chunk = from..(from + CHUNK).min(self.range.end);
-        let unchanged: Vec<(usize, u32)> =
+        let unchanged: Vec<(usize, PageSource)> =
             chunk.filter_map(|page| Some((page, self.pages.entries[page].source?))).collect();
-        if !unchanged.is_empty() {
-            let _ = self.shared.readers.with(|doc| {
-                for &(page, source) in &unchanged {
-                    (self.work)(doc, source as usize, page);
-                }
-                Ok(())
-            });
-            self.finish(unchanged.len());
-        }
+        let left = self.shared.read_sources(&unchanged, &self.work);
+        self.finish(unchanged.len() - left.len());
+        self.clone().read_changed(left);
         let renderer = self.shared.renderer().clone();
         renderer.spawn_background(move || self.run());
     }
 
+    /// Pages with unsaved changes are known only to the document thread.
+    fn read_changed(self: Arc<Self>, pages: Vec<usize>) {
+        let pages = pages.into_iter().map(|page| (page, self.pages.entries[page].key)).collect();
+        let shared = self.shared.clone();
+        shared.read_changed(pages, move |found, page| {
+            if let Some((doc, index)) = found {
+                (self.work)(doc, index, page);
+            }
+            self.finish(1);
+        });
+    }
+
     fn finish(&self, count: usize) {
-        if self.remaining.fetch_sub(count, Ordering::AcqRel) == count
+        if count > 0
+            && self.remaining.fetch_sub(count, Ordering::AcqRel) == count
             && let Some(done) = self.done.lock().unwrap().take()
         {
             done();
@@ -79,20 +86,9 @@ impl Session {
             pages,
             range,
         });
-        // Pages with unsaved changes are known only to the document thread.
-        let changed: Vec<usize> = batch.range.clone().filter(|&i| batch.pages.entries[i].source.is_none()).collect();
-        if !changed.is_empty() {
-            let batch = batch.clone();
-            shared.read_document(move |doc, table| {
-                for &page in &changed {
-                    if let Some(index) = table.index_of(batch.pages.entries[page].key) {
-                        (batch.work)(doc, index, page);
-                    }
-                }
-                batch.finish(changed.len());
-            });
-        }
-        for _ in 0..shared.renderer().background_threads().min(shared.readers.limit()) {
+        let changed = batch.range.clone().filter(|&i| batch.pages.entries[i].source.is_none()).collect();
+        batch.clone().read_changed(changed);
+        for _ in 0..shared.reading_threads() {
             let batch = batch.clone();
             shared.renderer().spawn_background(move || batch.run());
         }

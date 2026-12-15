@@ -71,7 +71,7 @@ mod tests {
 
     fn pages(heights: &[f32]) -> PageTable {
         let entries =
-            heights.iter().map(|&h| PageEntry::unsaved(&PageInfo { width: 500.0, height: h, ..Default::default() }));
+            heights.iter().map(|&h| PageEntry::new(&PageInfo { width: 500.0, height: h, ..Default::default() }));
         PageTable { entries: entries.collect() }
     }
 

@@ -3,7 +3,7 @@
 #
 # The toolchain is looked up in this order:
 #   1. $env:KOKO_RUST_BIN        - explicit path to a folder with cargo.exe and rustc.exe
-#   2. .tools\rustup             - private copy, installed by scripts\setup.ps1
+#   2. .tools\rustup             - private copy inside the project
 #   3. C:\dev\cell-evolution     - toolchain of the neighbouring project (only read, never changed)
 # Crates are always cached inside this project, in .tools\cargo.
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
@@ -14,7 +14,7 @@ $candidates = @(
     "C:\dev\cell-evolution\.tools\rustup\$toolchain"
 ) | Where-Object { $_ }
 $rustBin = $candidates | Where-Object { Test-Path (Join-Path $_ "cargo.exe") } | Select-Object -First 1
-if (-not $rustBin) { throw "Rust toolchain not found. Run scripts\setup.ps1 or set KOKO_RUST_BIN." }
+if (-not $rustBin) { throw "Rust toolchain not found. Install Rust (rustup.rs) and set KOKO_RUST_BIN to the folder with cargo.exe." }
 
 $env:CARGO_HOME = Join-Path $ProjectRoot ".tools\cargo"
 if (-not ($env:PATH -split ';' | Where-Object { $_ -eq $rustBin })) {

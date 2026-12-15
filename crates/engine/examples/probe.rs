@@ -48,7 +48,8 @@ fn save_png(path: &Path, picture: &Picture, area: &Rect) {
 /// Share of MuPDF's characters that the model has at the same place.
 fn compare_text(doc: &Document, index: usize, model: &PageModel, info: &PageInfo) -> (usize, usize, Vec<String>) {
     let text = doc.page_text(index, None).unwrap();
-    let mut cells: std::collections::HashMap<(i32, i32), Vec<(f32, f32, Vec<char>)>> = Default::default();
+    type Cell = Vec<(f32, f32, Vec<char>)>;
+    let mut cells: std::collections::HashMap<(i32, i32), Cell> = Default::default();
     for g in &model.glyphs {
         let center = g.quad.transform(&info.to_view).bounds().center();
         let chars = g.glyph.text().collect();

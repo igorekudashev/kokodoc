@@ -29,7 +29,15 @@ pub mod icon {
     pub const WARNING: &str = "\u{E7BA}";
     pub const DOCUMENT: &str = "\u{E8A5}";
     pub const LOCK: &str = "\u{E72E}";
-    pub const SELECT: &str = "\u{E8B0}";
+    pub const SELECT: &str = "\u{E762}";
+    pub const DELETE: &str = "\u{E74D}";
+    pub const SAVE_AS: &str = "\u{E792}";
+    pub const ROTATE: &str = "\u{E7AD}";
+    pub const ROTATE_LEFT: &str = "\u{E845}";
+    pub const TURN_OVER: &str = "\u{E895}";
+    pub const EXTRACT: &str = "\u{E8DE}";
+    pub const PAGE: &str = "\u{E7C3}";
+    pub const JOIN: &str = "\u{E89A}";
 }
 
 const ICONS: &str = "icons";
@@ -110,6 +118,7 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.menu_corner_radius = CornerRadius::same(8);
     v.extreme_bg_color = if dark { gray(24) } else { gray(255) };
     v.faint_bg_color = hover;
+    v.error_fg_color = if dark { Color32::from_rgb(0xFF, 0x9A, 0x8C) } else { Color32::from_rgb(0xB9, 0x28, 0x1B) };
     v.hyperlink_color = if dark { Color32::from_rgb(0x7F, 0xAE, 0xFF) } else { ACCENT };
     v.selection.bg_fill = if dark { Color32::from_rgb(0x2A, 0x55, 0xA5) } else { Color32::from_rgb(0xBF, 0xD6, 0xFB) };
     v.selection.stroke = Stroke::new(1.0, if dark { gray(255) } else { gray(16) });
@@ -151,6 +160,19 @@ pub fn icon_button(ui: &mut Ui, icon: &str, hint: &str, enabled: bool, selected:
 }
 
 pub fn icon_button_sized(ui: &mut Ui, icon: &str, hint: &str, enabled: bool, selected: bool, size: f32) -> Response {
+    icon_button_full(ui, icon, hint, enabled, selected, size, false)
+}
+
+/// `mirrored` swaps left and right: the icon font has no arrow that turns to the left.
+pub fn icon_button_full(
+    ui: &mut Ui,
+    icon: &str,
+    hint: &str,
+    enabled: bool,
+    selected: bool,
+    size: f32,
+    mirrored: bool,
+) -> Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
@@ -173,7 +195,18 @@ pub fn icon_button_sized(ui: &mut Ui, icon: &str, hint: &str, enabled: bool, sel
             v.text_color()
         };
         ui.painter().rect_filled(rect, 5.0, fill);
-        ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, icon_font(size * 0.5), color);
+        let mut galley = ui.painter().layout_no_wrap(icon.to_owned(), icon_font(size * 0.5), color);
+        let area = Align2::CENTER_CENTER.align_size_within_rect(galley.size(), rect);
+        if mirrored {
+            let width = galley.size().x;
+            for placed in &mut Arc::make_mut(&mut galley).rows {
+                let left = placed.pos.x;
+                for vertex in &mut Arc::make_mut(&mut placed.row).visuals.mesh.vertices {
+                    vertex.pos.x = width - 2.0 * left - vertex.pos.x;
+                }
+            }
+        }
+        ui.painter().galley(area.min, galley, color);
     }
     response.on_hover_text(hint)
 }

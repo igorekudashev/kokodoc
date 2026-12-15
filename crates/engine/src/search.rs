@@ -3,7 +3,7 @@
 //! Pages are read by several workers at once, starting with the page on screen. The text of visited pages
 //! stays in memory in compact form, so the next query needs no reading at all.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -130,10 +130,9 @@ fn flatten(page: &PageText) -> (Vec<char>, Vec<Option<(usize, usize)>>) {
     let mut text = Vec::with_capacity(page.chars.len() + page.lines.len());
     let mut origin = Vec::with_capacity(text.capacity());
     for (number, line) in page.lines.iter().enumerate() {
-        for index in line.first..line.first + line.count {
-            text.push(page.chars[index].c);
-            origin.push(Some((number, index)));
-        }
+        let range = line.first..line.first + line.count;
+        text.extend(page.chars[range.clone()].iter().map(|c| c.c));
+        origin.extend(range.map(|index| Some((number, index))));
         text.push('\n');
         origin.push(None);
     }
@@ -170,6 +169,13 @@ impl TextIndex {
         self.pages.get(&key).cloned()
     }
 
+    /// The page looks different now but still says the same, because it was only turned.
+    pub(crate) fn copy(&mut self, from: PageKey, to: PageKey) {
+        if let Some(text) = self.get(from) {
+            self.pages.insert(to, text);
+        }
+    }
+
     fn insert(&mut self, key: PageKey, text: Arc<str>) {
         if self.bytes + text.len() <= TEXT_BUDGET {
             self.bytes += text.len();
@@ -184,6 +190,8 @@ impl TextIndex {
 pub struct Search {
     pub query: Query,
     pages: Arc<PageTable>,
+    /// Pages that the document thread searches.
+    changed: HashSet<usize>,
     /// Position in the search order of the next chunk of pages.
     next: AtomicUsize,
     start: usize,
@@ -307,30 +315,41 @@ impl Search {
         }
         let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
         let mut unread = Vec::new();
-        for &page in &chunk {
+        let mut count = 0;
+        for &page in chunk.iter().filter(|page| !self.changed.contains(page)) {
             let entry = &self.pages.entries[page];
             let known = shared.text_index.lock().unwrap().get(entry.key);
             match (known, entry.source) {
-                (Some(text), _) => self.examine(page, &text),
                 (None, Some(source)) => unread.push((page, source)),
-                // Pages with unsaved changes are searched on the document thread.
-                (None, None) => {}
+                (known, _) => {
+                    self.examine(page, &known.unwrap_or_default());
+                    count += 1;
+                }
             }
         }
-        if !unread.is_empty() {
-            let _ = shared.readers.with(|doc| {
-                for &(page, source) in &unread {
-                    if self.stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    self.read(&shared, page, doc, source as usize);
-                }
-                Ok(())
-            });
-        }
-        self.finish_pages(&shared, chunk.len());
+        let left = shared.read_sources(&unread, |doc, index, page| {
+            if !self.stopped.load(Ordering::Relaxed) {
+                self.read(&shared, page, doc, index);
+            }
+        });
+        self.finish_pages(&shared, count + unread.len() - left.len());
+        self.clone().read_changed(&shared, left);
         let renderer = shared.renderer().clone();
         renderer.spawn_background(move || self.work(shared));
+    }
+}
+
+impl Search {
+    /// Searches pages that only the document thread can read.
+    fn read_changed(self: Arc<Self>, shared: &Arc<Shared>, pages: Vec<usize>) {
+        let pages = pages.into_iter().map(|page| (page, self.pages.entries[page].key)).collect();
+        let for_task = shared.clone();
+        shared.read_changed(pages, move |found, page| {
+            if let Some((doc, index)) = found.filter(|_| !self.stopped.load(Ordering::Relaxed)) {
+                self.read(&for_task, page, doc, index);
+            }
+            self.finish_pages(&for_task, 1);
+        });
     }
 }
 
@@ -339,6 +358,14 @@ impl Session {
     pub fn search(&self, query: Query, from: usize) -> Arc<Search> {
         let shared = self.shared();
         let pages = shared.status().pages;
+        let is_known = |key| shared.text_index.lock().unwrap().get(key).is_some();
+        let changed: Vec<usize> = pages
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.source.is_none() && !is_known(e.key))
+            .map(|(i, _)| i)
+            .collect();
         let search = Arc::new(Search {
             query,
             start: from.min(pages.len().saturating_sub(1)),
@@ -348,26 +375,11 @@ impl Session {
             stopped: AtomicBool::new(false),
             hits: Mutex::default(),
             last_wake: Mutex::new(Instant::now()),
+            changed: changed.iter().copied().collect(),
             pages,
         });
-        let changed: Vec<usize> = (0..search.pages.len())
-            .filter(|&i| {
-                let entry = &search.pages.entries[i];
-                entry.source.is_none() && shared.text_index.lock().unwrap().get(entry.key).is_none()
-            })
-            .collect();
-        if !changed.is_empty() {
-            let (search, shared) = (search.clone(), shared.clone());
-            self.shared().read_document(move |doc, table| {
-                for page in changed {
-                    if let Some(index) = table.index_of(search.pages.entries[page].key) {
-                        search.read(&shared, page, doc, index);
-                    }
-                }
-                shared.wake();
-            });
-        }
-        for _ in 0..shared.renderer().background_threads().min(shared.readers.limit()) {
+        search.clone().read_changed(shared, changed);
+        for _ in 0..shared.reading_threads() {
             let (search, shared) = (search.clone(), shared.clone());
             self.shared().renderer().spawn_background(move || search.work(shared));
         }
