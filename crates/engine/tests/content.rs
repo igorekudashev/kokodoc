@@ -74,6 +74,36 @@ fn arial() -> usize {
 }
 
 #[test]
+fn paragraphs_end_where_a_reader_sees_it() {
+    let path = temp("content-blocks.pdf");
+    let dots = |title: &str, count: usize, page: &str| format!("/F1 12 Tf ({title} {} {page}) Tj", ".".repeat(count));
+    let rows = [
+        "/F2 12 Tf (Foxes) Tj".to_owned(),
+        format!("/F1 12 Tf ({}) Tj", PARAGRAPH[0]),
+        format!("({}) Tj", PARAGRAPH[1]),
+        "(Later it comes back at night and finds an open ) Tj /F2 12 Tf (door in front of) Tj".to_owned(),
+        "(the old house.) Tj".to_owned(),
+        dots("Chapter one", 80, "3"),
+        dots("Chapter two", 79, "12"),
+        "(1. First point) Tj".to_owned(),
+        "(2. Second point) Tj".to_owned(),
+    ];
+    let line = |(i, row): (usize, &String)| format!("1 0 0 1 72 {} Tm {row} ", 700.0 - 14.4 * i as f32);
+    let content = format!("BT {} ET", rows.iter().enumerate().map(line).collect::<String>());
+    let doc = build(&[([595.0, 842.0], content)]);
+    let name = |n: &str| doc.new_name(n).unwrap();
+    let bold = [("Type", name("Font")), ("Subtype", name("Type1")), ("BaseFont", name("Helvetica-Bold"))];
+    let fonts = doc.page_object(0).unwrap().get("Resources").unwrap().get("Font").unwrap();
+    fonts.set("F2", &common::dict(&doc, &bold)).unwrap();
+    save(&doc, &path, None);
+
+    let found = texts(&Opened::file(&path), 0);
+    let starts: Vec<&str> = found.iter().map(|t| &t[..t.len().min(11)]).collect();
+    assert_eq!(starts, ["Foxes", "The quick b", "Chapter one", "Chapter two", "1. First po", "2. Second p"]);
+    assert_eq!(found[1], PARAGRAPH.join(" "), "bold words stay in their paragraph");
+}
+
+#[test]
 fn text_is_added_where_the_user_clicks() {
     let path = sample("content-new.pdf");
     let doc = Opened::file(&path);

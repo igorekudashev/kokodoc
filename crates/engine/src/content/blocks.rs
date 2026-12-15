@@ -168,8 +168,15 @@ struct Row {
     /// Width of the first word, and of a space.
     word: f32,
     space: f32,
+    /// Most of it is bold, and whether only a part of it is.
     bold: bool,
+    partly_bold: bool,
     bullet: bool,
+    /// Ends with a row of dots and a page number.
+    in_contents: bool,
+    /// Begins or ends like a sentence.
+    capital: bool,
+    full_stop: bool,
     /// Other short texts on the same baseline: typical of tables.
     in_table: bool,
     /// There is more text to the right on the same baseline: another column.
@@ -227,6 +234,7 @@ fn rows(page: &PageModel, lines: &[Line], group: &[usize], dir: Point) -> Vec<Ro
                 let shadowed = !g.shadows.is_empty();
                 shadowed || page.font_of(&page.show_of(g.glyph).state).is_some_and(|f| f.info.bold)
             };
+            let bold = line.glyphs.iter().filter(|g| bold(g)).count();
             Row {
                 index,
                 u0,
@@ -235,8 +243,17 @@ fn rows(page: &PageModel, lines: &[Line], group: &[usize], dir: Point) -> Vec<Ro
                 size: line.size,
                 word,
                 space: spaces.iter().copied().fold(f32::MAX, f32::min).min(0.3 * line.size),
-                bold: line.glyphs.iter().filter(|g| bold(g)).count() * 2 > line.glyphs.len(),
+                bold: bold * 2 > line.glyphs.len(),
+                partly_bold: (1..line.glyphs.len()).contains(&bold),
                 bullet: starts_with_bullet(line),
+                in_contents: is_contents_entry(line),
+                capital: line.chars.first().is_some_and(|c| !c.c.is_lowercase()),
+                full_stop: line
+                    .chars
+                    .iter()
+                    .rev()
+                    .find(|c| !c.c.is_whitespace())
+                    .is_some_and(|c| ".!?:;)»”\"".contains(c.c)),
                 in_table: false,
                 followed: false,
             }
@@ -280,6 +297,14 @@ fn starts_with_bullet(line: &Line) -> bool {
         return (text[label - 1] == '.' && end.is_whitespace()) || end == ')';
     }
     first.is_alphabetic() && text.get(1) == Some(&')')
+}
+
+/// "Introduction . . . . . 12": a line of a table of contents.
+fn is_contents_entry(line: &Line) -> bool {
+    let text = line.text();
+    let number = text.trim_end().trim_end_matches(char::is_alphanumeric);
+    let dots = number.chars().rev().take_while(|c| matches!(c, '.' | '…' | '·' | '_' | ' '));
+    number.len() < text.trim_end().len() && dots.filter(|c| *c != ' ').count() > 3
 }
 
 /// Lines that follow each other at an even distance, below each other and in the same size.
@@ -338,29 +363,36 @@ fn separated(above: &Row, below: &Row, rules: &[Rect]) -> bool {
 
 /// Cuts a chain where one paragraph ends and the next one begins.
 fn split_chain(rows: &[Row], chain: &[usize]) -> Vec<Vec<usize>> {
-    let right = column_edge(rows, chain);
+    let (right, is_certain) = column_edge(rows, chain);
+    let left = chain.iter().map(|&i| rows[i].u0).fold(f32::MAX, f32::min);
+    let is_doubtful = !is_certain && right - left < 2.0 * MIN_WRAP_WIDTH * rows[chain[0]].size;
     let mut parts: Vec<Vec<usize>> = Vec::new();
     for &next in chain {
+        let (last, this) = (parts.last().map(|p| &rows[p[p.len() - 1]]), &rows[next]);
+        // Two or three short lines say little about the width of the column: sentences are rather paragraphs.
+        let new_sentence = is_doubtful && this.capital && last.is_some_and(|l| l.full_stop);
         match parts.last_mut() {
-            Some(part) if continues(rows, part, &rows[next], right) => part.push(next),
+            Some(part) if !new_sentence && continues(rows, part, this, right) => part.push(next),
             _ => parts.push(vec![next]),
         }
     }
     parts
 }
 
-/// Right edge of the column that a chain of lines is set in.
-fn column_edge(rows: &[Row], chain: &[usize]) -> f32 {
+/// Right edge of the column that a chain of lines is set in, and whether the lines leave no doubt about it.
+fn column_edge(rows: &[Row], chain: &[usize]) -> (f32, bool) {
     let own = chain.iter().map(|&i| rows[i].u1).fold(f32::MIN, f32::max);
     let size = rows[chain[0]].size;
     let straight = chain.iter().filter(|&&i| own - rows[i].u1 < 0.12 * size).count();
+    let long = chain.iter().filter(|&&i| own - rows[i].u1 < 0.2 * (own - rows[i].u0)).count();
+    let is_certain = straight > 2 || (long > 3 && 2 * long > chain.len());
     if straight > 2 || chain.len() > 4 || chain.iter().any(|&i| rows[i].followed) {
-        return own;
+        return (own, is_certain);
     }
     // Two or three short lines say little: text with the same left edge shows how far lines can reach.
     let left = chain.iter().map(|&i| rows[i].u0).fold(f32::MAX, f32::min);
     let similar = rows.iter().filter(|r| (r.u0 - left).abs() < 3.0 * size && !r.followed);
-    similar.map(|r| r.u1).fold(own, f32::max)
+    (similar.map(|r| r.u1).fold(own, f32::max), false)
 }
 
 /// Whether a line belongs to the paragraph above it. `right`: right edge of the column.
@@ -369,7 +401,8 @@ fn continues(rows: &[Row], part: &[usize], this: &Row, right: f32) -> bool {
     let size = this.size;
     let near = |a: f32, b: f32| (a - b).abs() < 0.3 * size;
     let middle = |r: &Row| (r.u0 + r.u1) / 2.0;
-    if this.bullet || last.bold != this.bold {
+    // A bold line is a heading, unless the text above it is already partly bold.
+    if this.bullet || last.in_contents || (last.bold != this.bold && !last.partly_bold) {
         return false;
     }
     // How the left edges fit together, and the width that was available.

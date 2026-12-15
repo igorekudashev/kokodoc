@@ -72,6 +72,19 @@ typedef struct
 	float vx, vy, vw; /* vertical writing: origin offset and advance for font size 1 */
 } kk_glyph;
 
+/* Letters of the ligatures that have a Unicode character of their own, as in MuPDF's text extraction. */
+static int split_ligature(int *ucs)
+{
+	static const char *letters[] = { "ff", "fi", "fl", "ffi", "ffl", "st", "st" };
+	const char *s;
+	int n = 0;
+	if (ucs[0] < 0xFB00 || ucs[0] > 0xFB06)
+		return 1;
+	for (s = letters[ucs[0] - 0xFB00]; *s; s++)
+		ucs[n++] = *s;
+	return n;
+}
+
 static void fill_glyph(fz_context *ctx, pdf_font_desc *font, unsigned int code, int code_len, kk_glyph *g)
 {
 	int cid = pdf_lookup_cmap(font->encoding, code);
@@ -99,6 +112,8 @@ static void fill_glyph(fz_context *ctx, pdf_font_desc *font, unsigned int code, 
 		ucs[0] = FZ_REPLACEMENT_CHARACTER;
 		n = 1;
 	}
+	if (n == 1)
+		n = split_ligature(ucs);
 	for (i = 0; i < n && i < 4; i++)
 		g->ucs[i] = (uint32_t)ucs[i];
 
