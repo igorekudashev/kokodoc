@@ -43,6 +43,7 @@ pub fn step(action: Action) -> &'static str {
         Action::DetachFile => "удаление прикреплённого файла",
         Action::Save | Action::SaveAs | Action::Extract | Action::SaveFile => "запись файла",
         Action::Print => "печать",
+        Action::Travel => "отмена и возврат",
     }
 }
 
@@ -73,6 +74,7 @@ pub fn failure(action: Action) -> &'static str {
         Action::Print => "Документ не напечатан",
         Action::Save | Action::SaveAs => "Документ не сохранён",
         Action::Extract => "Страницы не извлечены",
+        Action::Travel => "Шаг не отменён",
     }
 }
 
@@ -100,6 +102,7 @@ pub fn explain(reason: &str) -> String {
         return text.to_owned();
     }
     let known = [
+        ("internal error", "Внутренняя ошибка программы, подробности — в koko-pdf-crash.log."),
         ("changed by another program", "Файл изменила другая программа. Сохраните документ под новым именем."),
         ("saving was cancelled", "Сохранение отменено."),
         ("the document has no pages", "В документе нет ни одной страницы."),

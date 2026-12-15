@@ -14,6 +14,7 @@ use crate::drafts::OUTDATED;
 use crate::edits::{WRONG_PASSWORD, io_message};
 use crate::pages::PageId;
 use crate::readers::{Contents, Source};
+use crate::safety::{INTERNAL, guarded};
 use crate::session::{Action, Busy, Command, Notice};
 
 /// A file that disappears when it is no longer needed.
@@ -184,7 +185,7 @@ impl Actor {
         let shared = self.shared.clone();
         let write = move || {
             let temp = TempFile::near(&target);
-            let result = work(temp.path(), &progress).and_then(|()| temp.replace(&target));
+            let result = guarded(|| work(temp.path(), &progress)).and_then(|()| temp.replace(&target));
             shared.send(Command::Written(action, target, result));
         };
         let thread = std::thread::Builder::new().name("save".into()).stack_size(SAVE_STACK);
@@ -201,6 +202,18 @@ impl Actor {
             }),
             Err(e) => self.written(Action::SaveAs, target, Err(e)),
         }
+    }
+
+    /// Writes a copy with all changes at once and leaves everything else as it is.
+    pub(crate) fn write_copy(&mut self, target: &Path) -> Result<()> {
+        self.finish_draft(true);
+        let copy = self.snapshot(target, &SaveProgress::default())?;
+        let temp = TempFile::near(target);
+        let file = temp.path().to_owned();
+        let thread = std::thread::Builder::new().name("copy".into()).stack_size(SAVE_STACK);
+        let write = thread.spawn(move || copy.doc.save_full(&file, &complete(), None)).expect("cannot start a thread");
+        write.join().unwrap_or_else(|_| Err(Error::new(INTERNAL)))?;
+        temp.replace(target)
     }
 
     pub(crate) fn extract(&mut self, pages: &[PageId], target: PathBuf) {

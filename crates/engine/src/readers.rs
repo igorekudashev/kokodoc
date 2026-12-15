@@ -7,12 +7,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 
 use koko_mupdf::{Document, Error, Result};
 
 use crate::edits::WRONG_PASSWORD;
 use crate::pages::FileId;
+use crate::safety::{self, INTERNAL, Mutex, guarded};
 
 /// Memory that the object tables of all copies may take.
 const TABLE_BUDGET: usize = 256 << 20;
@@ -64,12 +65,12 @@ impl Readers {
     /// Adds a file. `objects` is the size of its object table.
     pub fn add(&self, file: FileId, source: Source, objects: usize, threads: usize) {
         let limit = (TABLE_BUDGET / (objects.max(1) * TABLE_ENTRY)).clamp(1, threads.max(1));
-        self.pools.lock().unwrap().insert(file, Pool { source, idle: Vec::new(), open: 0, limit });
+        self.pools.lock().insert(file, Pool { source, idle: Vec::new(), open: 0, limit });
     }
 
     /// Closes all files except one. Copies that are in use at the moment are closed when they come back.
     pub fn keep_only(&self, file: Option<FileId>) {
-        let mut pools = self.pools.lock().unwrap();
+        let mut pools = self.pools.lock();
         let closed: Vec<Pool> = pools.extract_if(|id, _| Some(*id) != file).map(|(_, pool)| pool).collect();
         drop(pools);
         // Closing documents takes a moment: not while others wait for the lock.
@@ -79,42 +80,52 @@ impl Readers {
 
     /// How many threads can read a file at the same time.
     pub fn limit(&self, file: FileId) -> usize {
-        self.pools.lock().unwrap().get(&file).map_or(1, |p| p.limit)
+        self.pools.lock().get(&file).map_or(1, |p| p.limit)
     }
 
     /// Runs `f` with a copy of a file, waiting for a free one if necessary. `None`: the file is closed.
     pub fn with<T>(&self, file: FileId, f: impl FnOnce(&Document) -> Result<T>) -> Option<Result<T>> {
-        let mut pools = self.pools.lock().unwrap();
+        let mut pools = self.pools.lock();
         let source = loop {
             let pool = pools.get_mut(&file)?;
             if let Some((doc, uses)) = pool.idle.pop() {
                 drop(pools);
-                let result = f(&doc);
-                self.give_back(file, doc, uses + 1);
-                return Some(result);
+                return Some(self.use_copy(file, doc, uses + 1, f));
             }
             if pool.open < pool.limit {
                 pool.open += 1;
                 break pool.source.clone();
             }
-            pools = self.returned.wait(pools).unwrap();
+            pools = safety::wait(&self.returned, pools);
         };
         drop(pools);
 
-        match source.open() {
-            Ok(doc) => {
-                let result = f(&doc);
-                self.give_back(file, doc, 1);
-                Some(result)
-            }
+        match guarded(|| source.open()) {
+            Ok(doc) => Some(self.use_copy(file, doc, 1, f)),
             Err(e) => {
-                if let Some(pool) = self.pools.lock().unwrap().get_mut(&file) {
-                    pool.open -= 1;
-                }
-                self.returned.notify_all();
+                self.one_less(file);
                 Some(Err(e))
             }
         }
+    }
+
+    fn use_copy<T>(&self, file: FileId, doc: Document, uses: u32, f: impl FnOnce(&Document) -> Result<T>) -> Result<T> {
+        let result = guarded(|| f(&doc));
+        if result.as_ref().is_err_and(|e| e.message == INTERNAL) {
+            // Who knows in which state this copy is.
+            drop(doc);
+            self.one_less(file);
+        } else {
+            self.give_back(file, doc, uses);
+        }
+        result
+    }
+
+    fn one_less(&self, file: FileId) {
+        if let Some(pool) = self.pools.lock().get_mut(&file) {
+            pool.open -= 1;
+        }
+        self.returned.notify_all();
     }
 
     fn give_back(&self, file: FileId, doc: Document, uses: u32) {
@@ -124,7 +135,7 @@ impl Readers {
         } else {
             uses
         };
-        if let Some(pool) = self.pools.lock().unwrap().get_mut(&file) {
+        if let Some(pool) = self.pools.lock().get_mut(&file) {
             pool.idle.push((doc, uses));
         }
         self.returned.notify_all();

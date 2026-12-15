@@ -13,6 +13,7 @@ use crate::content::{Editor, PageModel, TextBlock, layout, read_page};
 use crate::images::{self, PictureSource};
 use crate::objects::{Draft, TextEdit, TextTarget, blocks, unit_quad};
 use crate::pages::{PageEntry, PageId, PageKey};
+use crate::safety::guarded;
 use crate::session::Action;
 
 /// A change of the pictures of a page. Positions are in view space; `picture` counts the pictures of the page
@@ -206,7 +207,7 @@ impl Actor {
             Err(e) if e.message == OUTDATED => return,
             Err(e) => Draft { number, problem: Some(e.message), ..Draft::default() },
         };
-        *self.shared.draft.lock().unwrap() = Some(Arc::new(answer));
+        *self.shared.draft.lock() = Some(Arc::new(answer));
         self.publish(false);
     }
 
@@ -222,7 +223,7 @@ impl Actor {
             self.doc.abandon_operation()?;
             draft.applied = false;
         }
-        let result = self.apply_draft(&mut draft, edit);
+        let result = guarded(|| self.apply_draft(&mut draft, edit));
         self.pages.entries[draft.index] = draft.before;
         if draft.applied {
             let info = self.doc.page_info(draft.index);
@@ -252,19 +253,16 @@ impl Actor {
             }
             _ => (Draft::default(), None),
         };
-        doc.begin_operation("Draft")?;
+        let operation = doc.begin_operation("Draft")?;
         let editor = &mut self.editor;
-        let applied = match (change, edit) {
-            (Some(change), _) => editor.apply(doc, index, model, &change),
+        match (change, edit) {
+            (Some(change), _) => editor.apply(doc, index, model, &change)?,
             (None, DraftEdit::Picture { picture, matrix, .. }) => {
-                editor.place_picture(doc, index, model, *picture, &matrix.then(&from_view))
+                editor.place_picture(doc, index, model, *picture, &matrix.then(&from_view))?;
             }
-            (None, _) => Ok(()),
-        };
-        if let Err(e) = applied {
-            doc.abandon_operation()?;
-            return Err(e);
+            (None, _) => {}
         }
+        operation.leave_open();
         draft.applied = true;
         Ok(answer)
     }
@@ -311,7 +309,7 @@ impl Actor {
     /// Ends editing: the last version becomes a step of the history or is taken back.
     pub(crate) fn finish_draft(&mut self, keep: bool) {
         let Some(draft) = self.draft.take() else { return };
-        *self.shared.draft.lock().unwrap() = None;
+        *self.shared.draft.lock() = None;
         if draft.applied && keep && self.doc.end_operation().is_ok() {
             let action = match draft.subject {
                 Subject::Text(TextTarget::New { .. }, _) => Action::AddText,

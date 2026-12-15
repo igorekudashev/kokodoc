@@ -5,12 +5,13 @@
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eframe::egui::{Context, Pos2, pos2};
 use koko_engine::attachments::FileChoice;
 use koko_engine::pages::{PageId, PageKey};
 use koko_engine::pdf::Point;
+use koko_engine::safety::Mutex;
 
 /// What a file dialog is for. `tab` is the number of the document's session.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,13 +85,13 @@ impl Dialogs {
     }
 
     pub fn take(&self) -> Vec<Picked> {
-        std::mem::take(&mut *self.results.lock().unwrap())
+        std::mem::take(&mut *self.results.lock())
     }
 
     /// Shows the dialog for a purpose. `suggestion` is the proposed name for files that will be written.
     pub fn ask(&mut self, purpose: Purpose, suggestion: Option<&Path>) {
         if let Some(files) = self.answers.pop_front() {
-            self.results.lock().unwrap().push((purpose, files));
+            self.results.lock().push((purpose, files));
             return (self.wake)();
         }
         let mut dialog = self.template.clone();
@@ -130,7 +131,7 @@ impl Dialogs {
                 Purpose::Picture { .. } => dialog.pick_file().into_iter().collect(),
                 _ => dialog.pick_files().unwrap_or_default(),
             };
-            results.lock().unwrap().push((purpose, files));
+            results.lock().push((purpose, files));
             wake();
         });
     }

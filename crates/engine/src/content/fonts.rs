@@ -395,10 +395,10 @@ mod tests {
         doc.undo().unwrap();
 
         // What was loaded during an operation that is taken back does not count any more.
-        doc.begin_operation("a version that nobody wanted").unwrap();
+        let operation = doc.begin_operation("a version that nobody wanted").unwrap();
         book.embed(&doc, face, &[b]).unwrap();
         assert_eq!(text(&doc, object, &[a.0, b.0]), "Ж-");
-        doc.abandon_operation().unwrap();
+        drop(operation);
         let font = doc.load_font(&doc.object(object).unwrap(), None).unwrap();
         assert!(font.has_shape(a.0) && !font.has_shape(b.0));
         drop(font);

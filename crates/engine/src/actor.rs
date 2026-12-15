@@ -14,6 +14,7 @@ use crate::edits::{self, Edit, Insertion, NewFile, PasswordNeeded};
 use crate::pages::{FileId, PageEntry, PageId, PageKey, PageSource, PageTable};
 use crate::readers::{Contents, Source};
 use crate::rescue;
+use crate::safety::guarded;
 use crate::save::{self, TempFile};
 use crate::session::{Action, Command, Notice, Phase, Shared};
 
@@ -77,10 +78,10 @@ const FIRST_MEASURED: usize = 64;
 
 impl Actor {
     pub(crate) fn run(shared: Arc<Shared>, commands: &Receiver<Command>, path: Option<PathBuf>, files: Vec<PathBuf>) {
-        let started = match &path {
+        let started = guarded(|| match &path {
             Some(path) => Self::open(&shared, commands, path),
             None => Self::create(&shared, commands, files),
-        };
+        });
         let mut actor = match started {
             Ok(Some(actor)) => actor,
             Ok(None) => return,
@@ -97,8 +98,42 @@ impl Actor {
             if matches!((&command, next), (Command::Draft(..), Some(Command::Draft(..)))) {
                 continue;
             }
-            actor.execute(command);
+            actor.obey(command);
         }
+    }
+
+    /// Carries out a command. A panic costs only this command, not the document with its unsaved changes.
+    fn obey(&mut self, command: Command) {
+        let action = command.action();
+        let written = matches!(command, Command::Written(..));
+        let done = guarded(|| {
+            self.execute(command);
+            Ok(())
+        });
+        if let Err(e) = done {
+            self.recover(written);
+            if let Some(action) = action {
+                self.fail(action, e);
+            }
+        }
+    }
+
+    /// Goes back to the last state that is known to be good. Operations that were open have taken themselves
+    /// back already, except for a draft, which belongs to this state.
+    fn recover(&mut self, written: bool) {
+        self.writing &= !written;
+        if !self.writing {
+            self.shared.update(|s| s.busy = None);
+        }
+        if self.draft.is_none() {
+            *self.shared.draft.lock() = None;
+            if let Ok((position, _)) = self.doc.undo_state() {
+                (self.position..position).for_each(|_| drop(self.doc.undo()));
+                (position..self.position).for_each(|_| drop(self.doc.redo()));
+            }
+        }
+        self.publish(true);
+        self.publish_files();
     }
 
     fn execute(&mut self, command: Command) {
@@ -106,7 +141,7 @@ impl Actor {
             Command::Close | Command::Password(_) => {}
             Command::List(page) => {
                 let list = match self.pages.index_of(page) {
-                    Some(index) => self.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None),
+                    Some(index) => guarded(|| self.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)),
                     None => Err(Error::new("the page no longer exists")),
                 };
                 self.shared.renderer().finish_list(self.shared.id, page, list);
@@ -114,6 +149,7 @@ impl Actor {
             }
             Command::Read(task) => task(&self.doc, &self.pages),
             Command::Written(action, path, result) => self.written(action, path, result),
+            Command::Rescue(path, answer) => drop(answer.send(guarded(|| self.write_copy(&path)))),
             // While a copy is being written, the document has to stay as it is.
             _ if self.writing => {}
             Command::Draft(edit, number) => self.draft(&edit, number),
@@ -292,7 +328,7 @@ impl Actor {
         let page = |(i, e): (usize, &PageEntry)| (e.key, PageSource { file, index: i as u32 });
         self.sources = self.pages.entries.iter().enumerate().map(page).collect();
         let ids = self.pages.entries.iter().map(|e| e.id).collect();
-        *self.shared.origins.lock().unwrap() = HashMap::from([(file, Arc::new(ids))]);
+        *self.shared.origins.lock() = HashMap::from([(file, Arc::new(ids))]);
         self.publish(false);
         self.shared.readers.keep_only(Some(file));
     }
@@ -305,7 +341,7 @@ impl Actor {
             self.shared.readers.add(id, file.source, file.objects, threads);
             let source = |(i, key): (usize, &PageKey)| (*key, PageSource { file: id, index: i as u32 });
             self.sources.extend(file.keys.iter().enumerate().map(source));
-            self.shared.origins.lock().unwrap().insert(id, Arc::new(file.ids));
+            self.shared.origins.lock().insert(id, Arc::new(file.ids));
         }
     }
 
@@ -339,6 +375,7 @@ impl Actor {
         }
     }
 
+    /// Tells the user that something could not be done.
     pub(crate) fn fail(&self, action: Action, error: Error) {
         if error.message != OUTDATED {
             self.shared.notify(Notice::Failed(action, error.message));
@@ -364,6 +401,12 @@ impl Actor {
                 self.change(action, |doc, entries| edits::fill(doc, &mut editor.fonts, entries, page, field, &value));
                 self.editor = editor;
             }
+            #[cfg(test)]
+            Edit::Mistake => self.change(action, |doc, entries| {
+                edits::insert_blank(doc, entries, None)?;
+                entries.clear();
+                panic!("on purpose");
+            }),
             Edit::Attach(files) => self.change(action, |doc, _| attachments::attach(doc, &files)),
             Edit::Detach(key) => self.change(action, |doc, _| attachments::detach(doc, &key)),
             Edit::Picture(page, edit) => {
@@ -436,7 +479,7 @@ impl Actor {
         let old = std::mem::replace(&mut self.pages.entries, entries);
         // These steps leave the text of the pages as it was.
         if matches!(action, Action::RotatePages | Action::FillForm) {
-            let mut texts = self.shared.text_index.lock().unwrap();
+            let mut texts = self.shared.text_index.lock();
             old.iter()
                 .zip(&self.pages.entries)
                 .filter(|(a, b)| a.key != b.key)
@@ -548,4 +591,71 @@ fn is_signed(doc: &Document) -> Result<bool> {
     let mut budget = 20_000;
     Ok(form.get("SigFlags").and_then(|f| f.as_int()).unwrap_or(0) & 1 != 0
         && form.get("Fields").is_some_and(|fields| signed_below(&fields, 0, &mut budget)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use koko_mupdf::{Encryption, SaveOptions};
+
+    use super::*;
+    use crate::render::Renderer;
+    use crate::safety::INTERNAL;
+    use crate::session::{Session, unsaved};
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(20), "{what} takes too long");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A panic in the middle of a command takes back this command and nothing else.
+    #[test]
+    fn mistakes_cost_one_command() {
+        let dir = std::env::temp_dir().join("koko-engine-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mistakes.pdf");
+        let new = Document::create().unwrap();
+        (0..3).for_each(|_| edits::insert_blank(&new, &mut Vec::new(), None).unwrap());
+        let options =
+            SaveOptions { garbage: 0, compress: false, use_object_streams: false, encryption: Encryption::Keep };
+        new.save_full(&file, &options, None).unwrap();
+
+        let renderer = Renderer::new(|| {});
+        let session = Session::open(&file, &renderer, Arc::new(|| {}));
+        wait("opening", || session.status().phase == Phase::Ready && session.status().pages.len() == 3);
+        session.insert_blank(None);
+        wait("inserting", || session.status().pages.len() == 4);
+
+        session.shared().send(Command::Edit(Edit::Mistake));
+        session.shared().send(Command::Read(Box::new(|_, _| panic!("on purpose"))));
+        wait("the message", || {
+            session.take_notices().iter().any(|n| matches!(n, Notice::Failed(_, m) if m == INTERNAL))
+        });
+        session.when_done({
+            let shared = session.shared().clone();
+            move || shared.notify(Notice::Printed(0))
+        });
+        wait("the mark", || session.take_notices().iter().any(|n| matches!(n, Notice::Printed(0))));
+        let status = session.status();
+        assert_eq!((status.pages.len(), status.modified, status.undo), (4, true, Some(Action::InsertPages)));
+        assert!(status.busy.is_none() && status.redo.is_none());
+
+        // Everything still works: the history, copies in an emergency, saving.
+        session.undo();
+        wait("undoing", || session.status().pages.len() == 3);
+        session.redo();
+        wait("redoing", || session.status().pages.len() == 4);
+        let copy = dir.join("mistakes-copy.pdf");
+        let document = unsaved().into_iter().find(|u| u.path().as_deref() == Some(&*file)).unwrap();
+        document.write_copy(&copy, Duration::from_secs(20)).unwrap();
+        assert_eq!(Document::open(&copy).unwrap().page_count().unwrap(), 4);
+        session.save();
+        wait("saving", || !session.status().modified);
+        assert_eq!(Document::open(&file).unwrap().page_count().unwrap(), 4);
+    }
 }

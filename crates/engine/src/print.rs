@@ -15,6 +15,7 @@ use crate::actor::Actor;
 use crate::pages::PageId;
 use crate::printer::{Patch, PrinterSetup, Printing, Sheet};
 use crate::render::PageWeight;
+use crate::safety::guarded;
 use crate::session::{Action, Notice};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -264,7 +265,7 @@ impl Actor {
         let title = name.unwrap_or_else(|| "koko-pdf".into());
         let shared = self.shared.clone();
         let work = move || {
-            let result = run(copy.document(), &pages, &title, job, &progress);
+            let result = guarded(|| run(copy.document(), &pages, &title, job, &progress));
             shared.update(|s| s.printing = None);
             match result {
                 Ok(()) => shared.notify(Notice::Printed(pages.len())),

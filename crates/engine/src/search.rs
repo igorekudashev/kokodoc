@@ -5,13 +5,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koko_mupdf::{Document, PageText, Quad};
 
 use crate::pages::{PageKey, PageTable};
+use crate::safety::Mutex;
 use crate::session::{Session, Shared};
 
 /// Searching stops after this many results.
@@ -238,7 +239,7 @@ impl Search {
 
     /// Searched and total number of pages.
     pub fn progress(&self) -> (usize, usize) {
-        (self.progress.lock().unwrap().done, self.pages.len())
+        (self.progress.lock().done, self.pages.len())
     }
 
     pub fn is_finished(&self) -> bool {
@@ -252,7 +253,7 @@ impl Search {
 
     /// The result at a position in the list of all results.
     pub fn place(&self, mut position: usize) -> Option<Place> {
-        for (&page, hits) in self.hits.lock().unwrap().iter() {
+        for (&page, hits) in self.hits.lock().iter() {
             if position < hits.len() {
                 return Some(Place { page, number: position });
             }
@@ -263,15 +264,15 @@ impl Search {
 
     /// Position of a result in the list. It grows while earlier pages are still being searched.
     pub fn position(&self, place: Place) -> usize {
-        let hits = self.hits.lock().unwrap();
+        let hits = self.hits.lock();
         hits.range(..place.page).map(|(_, h)| h.len()).sum::<usize>() + place.number
     }
 
     /// The closest result after the place where the search began, once it is certain that there is no closer one.
     pub fn nearest(&self) -> Option<Place> {
-        let certain = if self.is_finished() { self.pages.len() } else { self.progress.lock().unwrap().certain };
+        let certain = if self.is_finished() { self.pages.len() } else { self.progress.lock().certain };
         let end = self.start + certain;
-        let hits = self.hits.lock().unwrap();
+        let hits = self.hits.lock();
         let mut found = hits.range(self.start..end.min(self.pages.len())).next();
         if found.is_none() && end > self.pages.len() {
             found = hits.range(..end - self.pages.len()).next();
@@ -281,12 +282,12 @@ impl Search {
 
     /// Key of the page a result is on.
     pub fn key(&self, place: Place) -> Option<PageKey> {
-        self.hits.lock().unwrap().get(&place.page)?.get(place.number).map(|h| h.key)
+        self.hits.lock().get(&place.page)?.get(place.number).map(|h| h.key)
     }
 
     /// Results for a part of the list, for showing them on screen.
     pub fn slice(&self, range: Range<usize>) -> Vec<(usize, Hit)> {
-        let hits = self.hits.lock().unwrap();
+        let hits = self.hits.lock();
         let all = hits.iter().flat_map(|(page, list)| list.iter().map(move |h| (*page, h)));
         all.skip(range.start).take(range.len()).map(|(page, h)| (page, h.clone())).collect()
     }
@@ -315,7 +316,7 @@ impl Search {
             })
             .collect();
         let count = self.count.fetch_add(hits.len(), Ordering::Relaxed) + hits.len();
-        self.hits.lock().unwrap().insert(page, hits);
+        self.hits.lock().insert(page, hits);
         if count >= MAX_HITS {
             self.stop();
         }
@@ -325,15 +326,15 @@ impl Search {
         let key = self.pages.entries[page].key;
         let text: String = flatten(&doc.page_text(index, None).unwrap_or_default()).0.into_iter().collect();
         self.examine(page, &text);
-        shared.text_index.lock().unwrap().insert(key, text.into());
+        shared.text_index.lock().insert(key, text.into());
     }
 
     fn finish_pages(&self, shared: &Shared, pages: impl Iterator<Item = usize>) {
         let total = self.pages.len();
-        let mut progress = self.progress.lock().unwrap();
+        let mut progress = self.progress.lock();
         pages.for_each(|page| progress.finish((page + total - self.start) % total));
         drop(progress);
-        let mut last = self.last_wake.lock().unwrap();
+        let mut last = self.last_wake.lock();
         if last.elapsed() > Duration::from_millis(60) || self.is_finished() {
             *last = Instant::now();
             drop(last);
@@ -353,7 +354,7 @@ impl Search {
         let mut finished = Vec::new();
         for &page in chunk.iter().filter(|page| !self.changed.contains(page)) {
             let entry = &self.pages.entries[page];
-            let known = shared.text_index.lock().unwrap().get(entry.key);
+            let known = shared.text_index.lock().get(entry.key);
             match (known, entry.source) {
                 (None, Some(source)) => unread.push((page, source)),
                 (known, _) => {
@@ -394,7 +395,7 @@ impl Session {
     pub fn search(&self, query: Query, from: usize) -> Arc<Search> {
         let shared = self.shared();
         let pages = shared.status().pages;
-        let is_known = |key| shared.text_index.lock().unwrap().get(key).is_some();
+        let is_known = |key| shared.text_index.lock().get(key).is_some();
         let changed: Vec<usize> = pages
             .entries
             .iter()

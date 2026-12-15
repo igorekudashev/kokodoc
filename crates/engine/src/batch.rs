@@ -1,12 +1,13 @@
 //! Reading many pages on several threads.
 
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use koko_mupdf::Document;
 
 use crate::pages::{PageSource, PageTable};
+use crate::safety::Mutex;
 use crate::session::{Session, Shared};
 
 /// Pages per task. Tasks are short so that drawing can come in between.
@@ -56,7 +57,7 @@ impl Batch {
     fn finish(&self, count: usize) {
         if count > 0
             && self.remaining.fetch_sub(count, Ordering::AcqRel) == count
-            && let Some(done) = self.done.lock().unwrap().take()
+            && let Some(done) = self.done.lock().take()
         {
             done();
         }
@@ -119,10 +120,10 @@ impl Session {
                         out.push_str("\r\n");
                     }
                 }
-                parts.lock().unwrap()[page - first.0] = out;
+                parts.lock()[page - first.0] = out;
             },
             move || {
-                let mut text = std::mem::take(&mut *collected.lock().unwrap()).concat();
+                let mut text = std::mem::take(&mut *collected.lock()).concat();
                 text.truncate(text.trim_end_matches("\r\n").len());
                 done(text);
             },

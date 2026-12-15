@@ -48,6 +48,9 @@ pub(crate) enum Edit {
     Attach(Vec<PathBuf>),
     /// The key of an attached file.
     Detach(Vec<u8>),
+    /// Fails in the middle.
+    #[cfg(test)]
+    Mistake,
 }
 
 impl Edit {
@@ -59,6 +62,8 @@ impl Edit {
             Self::Blank { .. } | Self::Files(_) => Action::InsertPages,
             Self::Picture(_, edit) => edit.action(),
             Self::Fill(..) => Action::FillForm,
+            #[cfg(test)]
+            Self::Mistake => Action::InsertPages,
             Self::Attach(_) => Action::AttachFiles,
             Self::Detach(_) => Action::DetachFile,
         }

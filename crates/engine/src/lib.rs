@@ -15,6 +15,7 @@
 //! * [`pages`] - the list of pages and their identity;
 //! * [`batch`] - reading many pages on several threads;
 //! * [`search`] - finding text in the whole document;
+//! * [`safety`] - going on after a mistake in the program itself;
 //! * [`content`] - understanding and changing what is on a page.
 
 mod actor;
@@ -34,6 +35,7 @@ pub mod printer;
 pub mod readers;
 pub mod render;
 mod rescue;
+pub mod safety;
 mod save;
 pub mod search;
 pub mod session;

@@ -173,6 +173,26 @@ pub(crate) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+/// An undoable step that has begun. Whatever goes wrong, even a panic, the changes are taken back, unless the
+/// step is left open on purpose.
+#[must_use = "the changes are taken back as soon as this value is gone"]
+pub struct Operation<'a> {
+    doc: &'a Document,
+}
+
+impl Operation<'_> {
+    /// From now on [`Document::end_operation`] or [`Document::abandon_operation`] are responsible.
+    pub fn leave_open(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        let _ = self.doc.abandon_operation();
+    }
+}
+
 impl Document {
     fn from_raw(raw: *mut ffi::pdf_document) -> Result<Self> {
         let raw = NonNull::new(raw).ok_or_else(|| Error::new("no document"))?;
@@ -505,9 +525,11 @@ impl Document {
         check(unsafe { ffi::kk_enable_journal(ctx(), self.raw()) })
     }
 
-    pub fn begin_operation(&self, title: &str) -> Result<()> {
+    /// Starts an undoable step.
+    pub fn begin_operation(&self, title: &str) -> Result<Operation<'_>> {
         let title = cstring(title)?;
-        check(unsafe { ffi::kk_begin_operation(ctx(), self.raw(), title.as_ptr()) })
+        check(unsafe { ffi::kk_begin_operation(ctx(), self.raw(), title.as_ptr()) })?;
+        Ok(Operation { doc: self })
     }
 
     pub fn end_operation(&self) -> Result<()> {
@@ -520,17 +542,11 @@ impl Document {
 
     /// Runs `f` as one undoable step; any error rolls the document back.
     pub fn operation<T>(&self, title: &str, f: impl FnOnce(&Document) -> Result<T>) -> Result<T> {
-        self.begin_operation(title)?;
-        match f(self) {
-            Ok(v) => {
-                self.end_operation()?;
-                Ok(v)
-            }
-            Err(e) => {
-                self.abandon_operation()?;
-                Err(e)
-            }
-        }
+        let operation = self.begin_operation(title)?;
+        let value = f(self)?;
+        operation.leave_open();
+        self.end_operation()?;
+        Ok(value)
     }
 
     pub fn undo(&self) -> Result<()> {

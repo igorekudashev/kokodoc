@@ -2,7 +2,7 @@
 //! documents.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
@@ -13,9 +13,11 @@ use koko_engine::images::PictureSource;
 use koko_engine::pages::{PageId, PageKey};
 use koko_engine::pdf::Point;
 use koko_engine::render::Renderer;
+use koko_engine::safety::{Mutex, guarded};
 use koko_engine::session::{Notice, Phase, Session, Status};
 
 use crate::commands::UiCommand;
+use crate::crash;
 use crate::files::{self, Dialogs, Purpose};
 use crate::messages;
 use crate::printing::{Pages, PrintWindow};
@@ -78,7 +80,13 @@ pub struct App {
     /// Since when a document has been busy, for showing the progress only if it takes longer.
     busy_since: Option<f64>,
     window_title: String,
+    /// How many times in a row something went wrong in the interface.
+    failed_frames: u32,
 }
+
+/// The interface is drawn anew for every frame, so most mistakes are gone with the frame. After this many, the
+/// program gives up.
+const MAX_FAILED_FRAMES: u32 = 5;
 
 impl App {
     pub fn new(ctx: &Context, files: Vec<PathBuf>, settings: Settings) -> Self {
@@ -106,6 +114,7 @@ impl App {
             pages_area: Rect::NOTHING,
             busy_since: None,
             window_title: String::new(),
+            failed_frames: 0,
         };
         for file in files {
             app.open(&file);
@@ -612,7 +621,7 @@ impl App {
         }
         let (clipboard, wake) = (self.clipboard.clone(), self.wake.clone());
         tab.session.collect_text((first.page, first.index), (last.page, last.index), move |text| {
-            *clipboard.lock().unwrap() = Some(text);
+            *clipboard.lock() = Some(text);
             wake();
         });
     }
@@ -666,7 +675,7 @@ impl App {
         let ctx = ui.ctx().clone();
         self.use_picked(&ctx);
         self.use_dropped(&ctx);
-        let copied = self.clipboard.lock().unwrap().take();
+        let copied = self.clipboard.lock().take();
         if let Some(text) = copied {
             ctx.copy_text(text);
             self.toast(&ctx, "Текст скопирован", false);
@@ -1200,7 +1209,19 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.dialogs.set_owner(frame);
-        App::ui(self, ui);
+        let drawn = guarded(|| {
+            App::ui(self, ui);
+            Ok(())
+        });
+        match drawn {
+            Ok(()) => self.failed_frames = 0,
+            Err(e) if self.failed_frames < MAX_FAILED_FRAMES => {
+                self.failed_frames += 1;
+                self.toast(ui.ctx(), messages::explain(&e.message), true);
+                ui.ctx().request_repaint();
+            }
+            Err(_) => crash::give_up(),
+        }
         let (size, maximized) = ui.input(|i| {
             let v = i.viewport();
             (v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false))

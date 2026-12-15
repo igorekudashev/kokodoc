@@ -146,7 +146,7 @@ fn main() {
                 let block = &blocks[random.next(blocks.len())];
                 let (chars, frame) = change(&mut random, block);
                 let state = random.0;
-                doc.begin_operation("fuzz").unwrap();
+                doc.begin_operation("fuzz").unwrap().leave_open();
                 let result = layout(&doc, &page, block, &chars, &frame, &mut editor.fonts)
                     .and_then(|r| editor.apply(&doc, index, &page, &r.change).map(|()| r));
                 let problem = match result {
@@ -206,7 +206,7 @@ fn main() {
             let page = read_page(&doc, index).unwrap();
             if !page.images.is_empty() {
                 let number = random.next(page.images.len());
-                doc.begin_operation("fuzz").unwrap();
+                doc.begin_operation("fuzz").unwrap().leave_open();
                 let movement = Matrix::new(
                     random.real(0.2, 2.0),
                     0.0,

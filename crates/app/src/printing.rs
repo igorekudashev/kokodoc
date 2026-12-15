@@ -4,12 +4,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use eframe::egui::{self, ComboBox, Context, DragValue, Key, RichText, TextEdit, Ui, vec2};
 use koko_engine::pages::PageId;
 use koko_engine::print::{PrintJob, Scaling};
 use koko_engine::printer::{PrinterList, PrinterSetup, printers};
+use koko_engine::safety::Mutex;
 
 use crate::messages;
 use crate::theme::{self, ACCENT};
@@ -87,7 +88,7 @@ impl PrintWindow {
         let (found, wake) = (self.found.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let list = printers();
-            found.lock().unwrap().printers = Some(list);
+            found.lock().printers = Some(list);
             wake();
         });
     }
@@ -102,14 +103,14 @@ impl PrintWindow {
             theme::form_style(ui);
             ui.label(RichText::new("Печать").font(theme::semibold(16.0)));
             ui.add_space(8.0);
-            let found = self.found.lock().unwrap();
+            let found = self.found.lock();
             let (list, waiting, problem) = (found.printers.clone(), found.waiting, found.problem.clone());
             drop(found);
             ui.add_enabled_ui(!waiting, |ui| self.contents(ui, &pages, list.as_ref()))
                 .inner
                 .inspect(|_| {
                     if problem.is_some() {
-                        self.found.lock().unwrap().problem = None
+                        self.found.lock().problem = None
                     }
                 })
                 .or_else(|| {
@@ -121,11 +122,11 @@ impl PrintWindow {
                 })
         });
         self.keys_taken = ctx.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ctx);
-        let waiting = self.found.lock().unwrap().waiting;
+        let waiting = self.found.lock().waiting;
         match modal.inner {
             Some(true) => {
                 let printer = self.printer.clone()?;
-                let setup = self.found.lock().unwrap().setups.get(&printer).cloned();
+                let setup = self.found.lock().setups.get(&printer).cloned();
                 let job = PrintJob {
                     printer,
                     setup,
@@ -260,14 +261,14 @@ impl PrintWindow {
         let owner = unsafe { GetActiveWindow() };
         let (found, wake) = (self.found.clone(), self.wake.clone());
         let known = {
-            let mut found = found.lock().unwrap();
+            let mut found = found.lock();
             (found.waiting, found.problem) = (true, None);
             found.setups.get(&printer).cloned()
         };
         std::thread::spawn(move || {
             let setup = known.map_or_else(|| PrinterSetup::new(&printer), Ok);
             let changed = setup.and_then(|mut setup| Ok(setup.change(owner)?.then_some(setup)));
-            let mut found = found.lock().unwrap();
+            let mut found = found.lock();
             found.waiting = false;
             match changed {
                 Ok(Some(setup)) => drop(found.setups.insert(printer, setup)),

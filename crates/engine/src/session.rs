@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use koko_mupdf::{DocInfo, Document, Error, Matrix, OutlineItem, PageText, Point, Rect, SaveProgress};
 
@@ -24,6 +25,7 @@ use crate::pages::{FileId, PageId, PageKey, PageSource, PageTable};
 use crate::print::{PrintJob, PrintProgress};
 use crate::readers::Readers;
 use crate::render::Renderer;
+use crate::safety::{Mutex, guarded};
 use crate::search::TextIndex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,6 +61,8 @@ pub enum Action {
     /// Writing an attached file to disk.
     SaveFile,
     Print,
+    /// Undoing or redoing a step.
+    Travel,
 }
 
 impl Action {
@@ -180,7 +184,28 @@ pub(crate) enum Command {
     Print(Box<PrintJob>),
     /// A file was written in the background.
     Written(Action, PathBuf, Result<(), Error>),
+    /// Write a copy at once, whatever else is going on: the program cannot continue.
+    Rescue(PathBuf, Sender<Result<(), Error>>),
     Close,
+}
+
+impl Command {
+    /// What to call the command when something goes wrong.
+    pub fn action(&self) -> Option<Action> {
+        Some(match self {
+            Self::Edit(edit) => edit.action(),
+            Self::Draft(DraftEdit::Text(_), _) | Self::ChangeText(_) | Self::FinishDraft(_) => Action::EditText,
+            Self::Draft(DraftEdit::Picture { .. }, _) => Action::ChangePicture,
+            Self::Save => Action::Save,
+            Self::SaveAs(_) => Action::SaveAs,
+            Self::Extract(..) => Action::Extract,
+            Self::SaveFile(..) => Action::SaveFile,
+            Self::Print(_) => Action::Print,
+            Self::Written(action, ..) => *action,
+            Self::Undo | Self::Redo => Action::Travel,
+            Self::Password(_) | Self::List(_) | Self::Read(_) | Self::Rescue(..) | Self::Close => return None,
+        })
+    }
 }
 
 pub struct Shared {
@@ -208,7 +233,7 @@ const CHUNK: usize = 8;
 impl Shared {
     /// Where a page can be read without the document thread.
     pub fn page_source(&self, key: PageKey) -> Option<PageSource> {
-        let pages = self.status.lock().unwrap().pages.clone();
+        let pages = self.status.lock().pages.clone();
         pages.entries.iter().find(|e| e.key == key)?.source
     }
 
@@ -217,7 +242,7 @@ impl Shared {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap().clone()
+        self.status.lock().clone()
     }
 
     pub fn renderer(&self) -> &Renderer {
@@ -235,18 +260,18 @@ impl Shared {
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut Status)) {
-        f(&mut self.status.lock().unwrap());
+        f(&mut self.status.lock());
         (self.wake)();
     }
 
     pub(crate) fn notify(&self, notice: Notice) {
-        self.notices.lock().unwrap().push(notice);
+        self.notices.lock().push(notice);
         (self.wake)();
     }
 
     /// How many threads can read unchanged pages at the same time.
     pub(crate) fn reading_threads(&self) -> usize {
-        let file = self.status.lock().unwrap().pages.entries.iter().find_map(|e| e.source).map(|s| s.file);
+        let file = self.status.lock().pages.entries.iter().find_map(|e| e.source).map(|s| s.file);
         self.renderer.background_threads().min(file.map_or(1, |f| self.readers.limit(f)))
     }
 
@@ -261,7 +286,7 @@ impl Shared {
         self.renderer.spawn_background(move || {
             let mut task = Some(task);
             if let Some(source) = shared.page_source(page) {
-                let origin = shared.origins.lock().unwrap().get(&source.file).cloned().unwrap_or_default();
+                let origin = shared.origins.lock().get(&source.file).cloned().unwrap_or_default();
                 shared.readers.with(source.file, |doc| {
                     if let Some(task) = task.take() {
                         task(Some((doc, source.index as usize)), &|i| origin.get(i).copied());
@@ -319,7 +344,11 @@ impl Shared {
         let shared = self.clone();
         self.read_document(move |doc, table| {
             for (number, key) in pages {
-                work(table.index_of(key).map(|index| (doc, index)), number);
+                // Somebody may be waiting for all pages.
+                let _ = guarded(|| {
+                    work(table.index_of(key).map(|index| (doc, index)), number);
+                    Ok(())
+                });
             }
             shared.read_changed(rest, work);
         });
@@ -329,6 +358,34 @@ impl Shared {
 /// Handle of an open document. Dropping it closes the document.
 pub struct Session {
     shared: Arc<Shared>,
+}
+
+/// All documents that were opened and not closed yet.
+static OPEN: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// A document with changes that are not in a file.
+pub struct Unsaved {
+    shared: Arc<Shared>,
+}
+
+/// Documents that would lose something if the program ended now.
+pub fn unsaved() -> Vec<Unsaved> {
+    let open: Vec<Arc<Shared>> = OPEN.lock().iter().filter_map(Weak::upgrade).collect();
+    open.into_iter().filter(|shared| shared.status().modified).map(|shared| Unsaved { shared }).collect()
+}
+
+impl Unsaved {
+    /// The user's file; `None` for a new document.
+    pub fn path(&self) -> Option<PathBuf> {
+        self.shared.status().path
+    }
+
+    /// Writes a copy with all changes; for the case that the program cannot continue.
+    pub fn write_copy(&self, path: &Path, patience: Duration) -> Result<(), Error> {
+        let (answer, receiver) = channel();
+        self.shared.send(Command::Rescue(path.to_owned(), answer));
+        receiver.recv_timeout(patience).unwrap_or_else(|_| Err(Error::new("the document does not answer")))
+    }
 }
 
 impl Drop for Session {
@@ -387,6 +444,10 @@ impl Session {
             text_index: Mutex::default(),
             wake,
         });
+        let mut open = OPEN.lock();
+        open.retain(|other| other.strong_count() > 0);
+        open.push(Arc::downgrade(&shared));
+        drop(open);
         let actor = shared.clone();
         std::thread::Builder::new()
             .name("document".into())
@@ -409,7 +470,7 @@ impl Session {
     }
 
     pub fn take_notices(&self) -> Vec<Notice> {
-        std::mem::take(&mut self.shared.notices.lock().unwrap())
+        std::mem::take(&mut self.shared.notices.lock())
     }
 
     pub fn enter_password(&self, password: &str) {
@@ -508,7 +569,7 @@ impl Session {
 
     /// State of what is being edited.
     pub fn draft(&self) -> Option<Arc<Draft>> {
-        self.shared.draft.lock().unwrap().clone()
+        self.shared.draft.lock().clone()
     }
 
     pub fn undo(&self) {
@@ -561,7 +622,7 @@ impl Session {
 
     /// Pictures and texts of a page that can be edited; `None` while they are being loaded.
     pub fn page_objects(&self, page: PageKey, grouping: Grouping) -> Option<Arc<PageObjects>> {
-        let mut objects = self.shared.objects.lock().unwrap();
+        let mut objects = self.shared.objects.lock();
         match objects.get(&(page, grouping)) {
             Some(Objects::Ready(o)) => return Some(o.clone()),
             Some(Objects::Loading) => return None,
@@ -575,7 +636,7 @@ impl Session {
         let shared = self.shared.clone();
         let task: PageTask = Box::new(move |found, _| {
             let read = found.map(|(doc, index)| PageObjects::read(doc, index, grouping).unwrap_or_default());
-            let mut all = shared.objects.lock().unwrap();
+            let mut all = shared.objects.lock();
             match read {
                 Some(read) => all.insert((page, grouping), Objects::Ready(Arc::new(read))),
                 None => all.remove(&(page, grouping)),
@@ -589,7 +650,7 @@ impl Session {
 
     /// Text, links and more of a page; `None` while they are being loaded.
     pub fn page_details(&self, page: PageKey) -> Option<Arc<PageDetails>> {
-        let mut details = self.shared.details.lock().unwrap();
+        let mut details = self.shared.details.lock();
         match details.get(&page) {
             Some(Details::Ready(d)) => return Some(d.clone()),
             Some(Details::Loading) => return None,
@@ -618,7 +679,7 @@ impl Session {
                 };
                 Details::Ready(Arc::new(PageDetails { text, links: links.collect(), files, fields }))
             });
-            let mut all = shared.details.lock().unwrap();
+            let mut all = shared.details.lock();
             match details {
                 Some(details) => all.insert(page, details),
                 None => all.remove(&page),

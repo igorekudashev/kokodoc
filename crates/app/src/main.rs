@@ -1,4 +1,4 @@
-//! Entry point: window creation, command line, crash log.
+//! Entry point: window creation and command line.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::{egui, egui_wgpu, wgpu};
-use koko_pdf::App;
 use koko_pdf::settings::Settings;
+use koko_pdf::{App, crash};
 
 fn main() {
-    write_crash_log();
+    crash::watch();
     let settings = Settings::load();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     // Direct3D 12 is a part of Windows and works without a graphics card, too. The others are for computers
@@ -25,7 +25,7 @@ fn main() {
             Err(e) => problem = e.to_string(),
         }
     }
-    show_message(&format!("Не удалось создать окно. Возможно, поможет новый драйвер видеокарты.\n\n{problem}"));
+    crash::show_message(&format!("Не удалось создать окно. Возможно, поможет новый драйвер видеокарты.\n\n{problem}"));
 }
 
 fn window(settings: &Settings, wgpu_options: egui_wgpu::WgpuConfiguration) -> eframe::NativeOptions {
@@ -58,28 +58,4 @@ fn graphics(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
         }));
     }
     egui_wgpu::WgpuConfiguration { wgpu_setup: egui_wgpu::WgpuSetup::CreateNew(setup), ..Default::default() }
-}
-
-/// A window of Windows itself, for when there is no other.
-fn show_message(text: &str) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn MessageBoxW(owner: isize, text: *const u16, title: *const u16, kind: u32) -> i32;
-    }
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    const ERROR_ICON: u32 = 0x10;
-    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("koko-pdf").as_ptr(), ERROR_ICON) };
-}
-
-/// A crash leaves a description in `koko-pdf-crash.log` next to the program.
-fn write_crash_log() {
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if let Ok(exe) = std::env::current_exe() {
-            let trace = std::backtrace::Backtrace::force_capture();
-            let text = format!("koko-pdf {}\r\n{info}\r\n{trace}\r\n", env!("CARGO_PKG_VERSION"));
-            let _ = std::fs::write(exe.with_file_name("koko-pdf-crash.log"), text);
-        }
-        default(info);
-    }));
 }

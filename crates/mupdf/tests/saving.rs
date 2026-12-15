@@ -45,13 +45,13 @@ fn copies_share_nothing() {
     .unwrap();
     let original = || doc.object(number).unwrap().get("Inner").unwrap().len();
 
-    doc.begin_operation("change a copy").unwrap();
+    let operation = doc.begin_operation("change a copy").unwrap();
     let copy = doc.add_object(&doc.object(number).unwrap().copy().unwrap()).unwrap();
     let inner = copy.get("Inner").unwrap();
     inner.set("Two", &doc.add_object(&doc.new_int(2).unwrap()).unwrap()).unwrap();
     assert_eq!((inner.len(), original()), (2, 1));
     drop((inner, copy));
-    doc.abandon_operation().unwrap();
+    drop(operation);
     assert_eq!(original(), 1);
 }
 

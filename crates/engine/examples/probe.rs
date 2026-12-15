@@ -113,7 +113,7 @@ fn try_edit(
     let expected = new_words.join(" ");
 
     let before = render(doc, index, info);
-    doc.begin_operation("probe").unwrap();
+    doc.begin_operation("probe").unwrap().leave_open();
     let mut report = EditReport {
         before: text.clone(),
         expected: expected.clone(),

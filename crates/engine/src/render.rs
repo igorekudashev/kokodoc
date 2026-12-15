@@ -8,12 +8,13 @@
 //! rasterising parts of the list (any thread, any number of times). Lists are cached by [`PageKey`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar};
 
 use koko_mupdf::{Cookie, DisplayList, LIST_ANNOTS, LIST_WIDGETS, ListStats, Matrix};
 
 use crate::limits::limits;
 use crate::pages::PageKey;
+use crate::safety::{self, Mutex, guarded};
 use crate::session::{Command, Shared};
 
 /// A rectangle of a page at a certain scale.
@@ -185,7 +186,7 @@ impl Renderer {
 
     /// Replaces the list of wanted pictures, most important first.
     pub fn set_wanted(&self, shared: &Arc<Shared>, tiles: Vec<TileId>) {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.state.lock();
         let ids: HashSet<TileId> = tiles.iter().copied().collect();
         for running in &state.running {
             if !ids.contains(&running.id) {
@@ -201,30 +202,30 @@ impl Renderer {
 
     /// Pictures finished since the last call.
     pub fn take_results(&self) -> Vec<Tile> {
-        std::mem::take(&mut self.queue.state.lock().unwrap().results)
+        std::mem::take(&mut self.queue.state.lock().results)
     }
 
     /// Why a page cannot be drawn.
     pub fn failure(&self, page: PageKey) -> Option<String> {
-        self.queue.state.lock().unwrap().failures.get(&page).cloned()
+        self.queue.state.lock().failures.get(&page).cloned()
     }
 
     /// Nothing is being drawn and nothing is waiting.
     pub fn is_idle(&self) -> bool {
-        let state = self.queue.state.lock().unwrap();
+        let state = self.queue.state.lock();
         state.wanted.is_empty() && state.running.is_empty()
     }
 
     /// Runs a task when no drawing is needed. Tasks have to be short (a few pages): while they run, the
     /// thread is not available for drawing.
     pub fn spawn_background(&self, task: impl FnOnce() + Send + 'static) {
-        self.queue.state.lock().unwrap().background.push_back(Box::new(task));
+        self.queue.state.lock().background.push_back(Box::new(task));
         self.queue.changed.notify_one();
     }
 
     /// Called by the document thread: the list of a page with unsaved changes is ready.
     pub(crate) fn finish_list(&self, doc: u64, page: PageKey, list: koko_mupdf::Result<DisplayList>) {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.state.lock();
         if let Err(e) = &list {
             state.failures.insert(page, e.message.clone());
         }
@@ -237,7 +238,7 @@ impl Renderer {
 
     /// The display list of a page if it happens to be cached.
     pub fn cached_list(&self, doc: u64, page: PageKey) -> Option<Arc<DisplayList>> {
-        let state = self.queue.state.lock().unwrap();
+        let state = self.queue.state.lock();
         match state.lists.get(&doc)?.map.get(&page)? {
             ListState::Ready(list) => Some(list.clone()),
             _ => None,
@@ -246,7 +247,7 @@ impl Renderer {
 
     /// Frees everything that belongs to a closed document.
     pub fn forget_document(&self, doc: u64) {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.state.lock();
         state.lists.remove(&doc);
         if state.shared.as_ref().is_some_and(|s| s.id == doc) {
             state.shared = None;
@@ -258,7 +259,7 @@ impl Renderer {
     }
 
     pub fn shutdown(&self) {
-        let mut state = self.queue.state.lock().unwrap();
+        let mut state = self.queue.state.lock();
         state.stop = true;
         for running in &state.running {
             running.cookie.cancel();
@@ -327,13 +328,13 @@ fn pick(state: &mut State, threads: usize) -> Option<Work> {
 }
 
 fn worker(queue: &Queue) {
-    let mut state = queue.state.lock().unwrap();
+    let mut state = queue.state.lock();
     loop {
         if state.stop {
             return;
         }
         let Some(work) = pick(&mut state, queue.threads) else {
-            state = queue.changed.wait(state).unwrap();
+            state = safety::wait(&queue.changed, state);
             continue;
         };
         drop(state);
@@ -341,9 +342,9 @@ fn worker(queue: &Queue) {
             Work::Draw(list, id, cookie) => {
                 let mut rgba = vec![0u8; id.width as usize * id.height as usize * 4];
                 let matrix = Matrix::scale(id.scale(), id.scale());
-                let drawn =
-                    list.render(&matrix, id.x, id.y, id.width as usize, id.height as usize, &mut rgba, Some(&cookie));
-                state = queue.state.lock().unwrap();
+                let (width, height) = (id.width as usize, id.height as usize);
+                let drawn = guarded(|| list.render(&matrix, id.x, id.y, width, height, &mut rgba, Some(&cookie)));
+                state = queue.state.lock();
                 state.running.retain(|r| !Arc::ptr_eq(&r.cookie, &cookie));
                 if !cookie.is_cancelled() {
                     if let Err(e) = drawn {
@@ -364,7 +365,7 @@ fn worker(queue: &Queue) {
                 });
                 match list {
                     Some(Ok(list)) => {
-                        if let Some(lists) = queue.state.lock().unwrap().lists.get_mut(&shared.id) {
+                        if let Some(lists) = queue.state.lock().lists.get_mut(&shared.id) {
                             lists.insert(page, Ok(list));
                         }
                     }
@@ -376,11 +377,14 @@ fn worker(queue: &Queue) {
                 queue.changed.notify_all();
             }
             Work::Background(task) => {
-                task();
-                queue.state.lock().unwrap().background_running -= 1;
+                let _ = guarded(|| {
+                    task();
+                    Ok(())
+                });
+                queue.state.lock().background_running -= 1;
                 queue.changed.notify_all();
             }
         }
-        state = queue.state.lock().unwrap();
+        state = queue.state.lock();
     }
 }
