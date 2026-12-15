@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{Opened, build, save, temp};
-use koko_engine::content::Align;
-use koko_engine::images::PictureSource;
-use koko_engine::objects::{Draft, EditChar, Grouping, PageObjects, Shape, Text, TextEdit, TextTarget};
-use koko_engine::pages::{Layers, PageKey, Thing};
-use koko_engine::pdf::sysfont::system_fonts;
-use koko_engine::pdf::{Document, Matrix, Point};
-use koko_engine::session::{Action, Notice};
+use kokodoc_engine::content::Align;
+use kokodoc_engine::images::PictureSource;
+use kokodoc_engine::objects::{Draft, EditChar, Grouping, PageObjects, Shape, Text, TextEdit, TextTarget};
+use kokodoc_engine::pages::{Layers, PageKey, Thing};
+use kokodoc_engine::pdf::sysfont::system_fonts;
+use kokodoc_engine::pdf::{Document, Matrix, Point};
+use kokodoc_engine::session::{Action, Notice};
 
 const PARAGRAPH: [&str; 4] = [
     "The quick brown fox jumps over the lazy dog and runs away from",

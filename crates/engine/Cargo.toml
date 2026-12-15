@@ -1,16 +1,17 @@
 [package]
-name = "koko-engine"
-description = "Document model, background rendering and content editing of koko-pdf (no user interface)"
+name = "kokodoc-engine"
+description = "Document model, background rendering and content editing of kokodoc (no user interface)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
 [lib]
-name = "koko_engine"
+name = "kokodoc_engine"
 
 [dependencies]
-koko-mupdf = { path = "../mupdf" }
+kokodoc-mupdf = { path = "../mupdf" }
 png = "0.18"
 image-webp = "0.2"
 windows-sys = { version = "0.61", features = [

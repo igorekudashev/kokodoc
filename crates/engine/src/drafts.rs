@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use koko_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Operation, Point, Rect, Result};
+use kokodoc_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Operation, Point, Rect, Result};
 
 use crate::actor::Actor;
 use crate::content::{Editor, PageModel, TextBlock, TextChange, layout, layout_whole, read_page};

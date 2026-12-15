@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use koko_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
+use kokodoc_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
 
 use crate::edits::io_message;
 use crate::pages::PageId;

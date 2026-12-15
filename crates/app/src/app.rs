@@ -8,13 +8,13 @@ use eframe::egui::{
     self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
     RichText, Sense, TextEdit, Ui, vec2,
 };
-use koko_engine::attachments::FileChoice;
-use koko_engine::images::PictureSource;
-use koko_engine::pages::{PageId, PageKey};
-use koko_engine::pdf::Point;
-use koko_engine::render::Renderer;
-use koko_engine::safety::{Mutex, guarded};
-use koko_engine::session::{Notice, Phase, Session, Status};
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::images::PictureSource;
+use kokodoc_engine::pages::{PageId, PageKey};
+use kokodoc_engine::pdf::Point;
+use kokodoc_engine::render::Renderer;
+use kokodoc_engine::safety::{Mutex, guarded};
+use kokodoc_engine::session::{Notice, Phase, Session, Status};
 
 use crate::commands::UiCommand;
 use crate::crash;
@@ -776,7 +776,7 @@ impl App {
 
     fn update_title(&mut self, ctx: &Context) {
         let name = self.tabs.get(self.active).map(|t| t.title(&t.session.status()));
-        let title = name.map_or_else(|| "koko-pdf".to_owned(), |n| format!("{n} — koko-pdf"));
+        let title = name.map_or_else(|| "kokodoc".to_owned(), |n| format!("{n} — kokodoc"));
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -1093,7 +1093,7 @@ impl App {
                 ui.add_space((ui.available_height() * 0.14).max(16.0));
                 ui.label(RichText::new(icon::DOCUMENT).font(theme::icon_font(44.0)).color(theme::ACCENT));
                 ui.add_space(6.0);
-                ui.label(theme::heading("koko-pdf"));
+                ui.label(theme::heading("kokodoc"));
                 ui.label(RichText::new("Просмотр и правка PDF").color(theme::weak(ui)));
                 ui.add_space(16.0);
                 for (symbol, text, what) in [

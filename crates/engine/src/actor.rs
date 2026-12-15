@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, PageInfo, Result};
+use kokodoc_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, PageInfo, Result};
 
 use crate::attachments;
 use crate::content::Editor;
@@ -606,7 +606,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use koko_mupdf::{Encryption, SaveOptions};
+    use kokodoc_mupdf::{Encryption, SaveOptions};
 
     use super::*;
     use crate::render::Renderer;
@@ -624,7 +624,7 @@ mod tests {
     /// A panic in the middle of a command takes back this command and nothing else.
     #[test]
     fn mistakes_cost_one_command() {
-        let dir = std::env::temp_dir().join("koko-engine-tests");
+        let dir = std::env::temp_dir().join("kokodoc-engine-tests");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("mistakes.pdf");
         let new = Document::create().unwrap();

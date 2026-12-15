@@ -1,13 +1,20 @@
-//! Preferences in a small text file next to the program, so that the exe stays portable.
+//! What the program remembers between two starts: recent files, the window and the side panel.
 //!
-//! The file is created when there is something to remember. If the folder is read-only, the program simply
-//! works without it.
+//! It lies in the profile of the user, so the exe stays alone wherever it is, for example on the desktop. If nothing
+//! can be written there, the program simply works without it.
 
 use std::path::{Path, PathBuf};
 
 use crate::sidebar::Panel;
 
 const MAX_RECENT: usize = 12;
+
+/// The folder for the settings and the crash log. `KOKODOC_HOME` names another one: tests must not touch what
+/// belongs to the user.
+pub fn folder() -> Option<PathBuf> {
+    let own = std::env::var_os("KOKODOC_HOME").map(PathBuf::from);
+    own.or_else(|| Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("kokodoc")))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -25,9 +32,8 @@ impl Settings {
         Self { file: None, recent: Vec::new(), panel: Some(Panel::Pages), window: None, maximized: false }
     }
 
-    /// Reads `koko-pdf.ini` next to the program.
     pub fn load() -> Self {
-        let file = std::env::current_exe().ok().map(|exe| exe.with_extension("ini"));
+        let file = folder().map(|folder| folder.join("settings.ini"));
         let mut settings = Self { file, ..Self::in_memory() };
         let text = settings.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
         settings.parse(&text);
@@ -75,6 +81,7 @@ impl Settings {
 
     pub fn save(&self) {
         if let Some(file) = &self.file {
+            let _ = file.parent().map(std::fs::create_dir_all);
             let _ = std::fs::write(file, self.print());
         }
     }

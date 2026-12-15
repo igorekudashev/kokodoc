@@ -9,7 +9,7 @@ use std::io::Write;
 use std::ops::Range;
 use std::sync::Arc;
 
-use koko_mupdf::{DisplayList, Document, Error, Matrix, Obj, Point, Rect, Result};
+use kokodoc_mupdf::{DisplayList, Document, Error, Matrix, Obj, Point, Rect, Result};
 
 use super::fonts::{FaceId, FontBook};
 use super::model::*;

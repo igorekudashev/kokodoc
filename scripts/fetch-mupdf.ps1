@@ -12,7 +12,7 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Downloads = Join-Path $ProjectRoot ".tools\downloads"
 $Archive = Join-Path $Downloads "mupdf-$Version-source.tar.gz"
 $Target = Join-Path $ProjectRoot "third_party\mupdf"
-$Stamp = Join-Path $Target ".koko-version"
+$Stamp = Join-Path $Target ".kokodoc-version"
 
 if ((Test-Path $Stamp) -and ((Get-Content $Stamp -Raw).Trim() -eq $Version)) {
     Write-Host "MuPDF $Version is already in place: $Target"

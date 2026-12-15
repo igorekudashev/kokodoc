@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use koko_engine::pdf::{PageText, Point, Quad, TextLine};
+use kokodoc_engine::pdf::{PageText, Point, Quad, TextLine};
 
 /// Position between two characters of a page. Ordered as a reader goes through the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,7 +131,7 @@ pub fn range_text(text: &PageText, range: Range<usize>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koko_engine::pdf::{Char, Rect};
+    use kokodoc_engine::pdf::{Char, Rect};
 
     /// Characters 10 units wide, lines 12 units high with 20 units between them.
     fn page(lines: &[&str]) -> PageText {

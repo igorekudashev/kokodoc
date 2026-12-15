@@ -1,7 +1,7 @@
 //! Small windows that ask the user something. One at a time; the document behind them is not available.
 
 use eframe::egui::{self, Button, Context, Key, Label, RichText, Ui, vec2};
-use koko_engine::edits::Insertion;
+use kokodoc_engine::edits::Insertion;
 
 use crate::theme::{self, ACCENT};
 

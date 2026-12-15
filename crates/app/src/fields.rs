@@ -7,9 +7,9 @@ use eframe::egui::{
     self, Color32, CursorIcon, FontId, Key, Modifiers, Painter, Popup, PopupCloseBehavior, Rect, Response, ScrollArea,
     Stroke, TextEdit, Ui, pos2,
 };
-use koko_engine::forms::{Field, FieldKind, FieldValue};
-use koko_engine::pages::{PageId, PageKey};
-use koko_engine::session::{PageDetails, Session};
+use kokodoc_engine::forms::{Field, FieldKind, FieldValue};
+use kokodoc_engine::pages::{PageId, PageKey};
+use kokodoc_engine::session::{PageDetails, Session};
 
 use crate::theme::{self, ACCENT};
 
@@ -26,7 +26,7 @@ pub struct Outcome {
     /// The pointer is over a field: clicks do not concern the text below.
     pub pointer_taken: bool,
     /// This part of a page has to be visible.
-    pub reveal: Option<(PageId, koko_engine::pdf::Rect)>,
+    pub reveal: Option<(PageId, kokodoc_engine::pdf::Rect)>,
 }
 
 /// A field whose contents are being changed.
@@ -45,7 +45,7 @@ pub struct Fields {
     known: HashMap<PageId, Arc<PageDetails>>,
 }
 
-fn on_screen(page: Rect, zoom: f32, r: &koko_engine::pdf::Rect) -> Rect {
+fn on_screen(page: Rect, zoom: f32, r: &kokodoc_engine::pdf::Rect) -> Rect {
     Rect::from_min_max(
         page.min + egui::vec2(r.x0, r.y0) * zoom,
         pos2(page.min.x + r.x1 * zoom, page.min.y + r.y1 * zoom),

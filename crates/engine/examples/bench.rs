@@ -4,8 +4,8 @@
 
 use std::time::Instant;
 
-use koko_engine::content::{find_lines, read_page};
-use koko_mupdf::{DisplayList, Document, Matrix};
+use kokodoc_engine::content::{find_lines, read_page};
+use kokodoc_mupdf::{DisplayList, Document, Matrix};
 
 fn best<T>(runs: usize, mut f: impl FnMut() -> T) -> (f64, T) {
     let mut best = f64::INFINITY;
@@ -38,7 +38,7 @@ fn main() {
     for (name, scale) in [("thumbnail", 116.0 / info.width), ("at 132 %", 1.764), ("at 400 %", 5.33)] {
         let (w, h) = ((info.width * scale) as usize, (info.height * scale) as usize);
         if w * h < 40_000_000 {
-            koko_mupdf::shrink_store(0);
+            kokodoc_mupdf::shrink_store(0);
             let (first, _) = best(1, || render(&list, scale, 0, 0, w, h));
             let (again, _) = best(3, || render(&list, scale, 0, 0, w, h));
             println!("whole page {name:<12}  {first:8.2} ms   again {again:.2} ms   {w}x{h}");

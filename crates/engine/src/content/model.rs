@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use koko_mupdf::{FontInfo, Glyph, Matrix, Point, Quad, Rect};
+use kokodoc_mupdf::{FontInfo, Glyph, Matrix, Point, Quad, Rect};
 
 /// A content stream: the page itself or a form XObject drawn by it.
 #[derive(Clone, Debug)]

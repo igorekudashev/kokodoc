@@ -6,10 +6,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use koko_engine::print::{PrintJob, Scaling};
-use koko_engine::printer::printers;
-use koko_engine::render::Renderer;
-use koko_engine::session::{Notice, Phase, Session};
+use kokodoc_engine::print::{PrintJob, Scaling};
+use kokodoc_engine::printer::printers;
+use kokodoc_engine::render::Renderer;
+use kokodoc_engine::session::{Notice, Phase, Session};
 
 fn main() {
     let mut args = std::env::args().skip(1);

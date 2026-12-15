@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use koko_mupdf::{Document, Error, Obj, Result};
+use kokodoc_mupdf::{Document, Error, Obj, Result};
 
 use crate::content::FontBook;
 use crate::drafts::{OUTDATED, PictureEdit};

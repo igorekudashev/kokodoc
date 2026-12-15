@@ -3,7 +3,7 @@
 mod common;
 
 use common::sample;
-use koko_mupdf::{Document, Matrix, Rect};
+use kokodoc_mupdf::{Document, Matrix, Rect};
 
 #[test]
 fn renders_page_and_reads_text() {

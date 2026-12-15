@@ -8,7 +8,7 @@ use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use koko_mupdf::{Document, Error, Matrix, Obj, Result};
+use kokodoc_mupdf::{Document, Error, Matrix, Obj, Result};
 
 use crate::edits::{io_message, new_page};
 
@@ -241,7 +241,7 @@ pub(crate) fn add_pixels<'d>(
         &plain
     };
     let object = if photo && colors == 3 {
-        doc.add_image(&koko_mupdf::encode_jpeg(samples, width, height, 92)?)?.0
+        doc.add_image(&kokodoc_mupdf::encode_jpeg(samples, width, height, 92)?)?.0
     } else {
         PngFile::parse(&pack(width, height, samples, colors == 1)?).ok_or_else(bad_picture)?.add(doc)?
     };

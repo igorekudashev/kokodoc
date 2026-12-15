@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use koko_mupdf::sysfont::system_fonts;
-use koko_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
+use kokodoc_mupdf::sysfont::system_fonts;
+use kokodoc_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
 
 use crate::content::fonts::face_id;
 use crate::content::lexer::{Lexer, Op, Operand};

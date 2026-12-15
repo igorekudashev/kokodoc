@@ -1,4 +1,4 @@
-//! How long page operations and saving take: `cargo run --release -p koko-engine --example pages -- FILE...`
+//! How long page operations and saving take: `cargo run --release -p kokodoc-engine --example pages -- FILE...`
 //!
 //! Works on copies in `testdata/generated/edited`; with `--keep` the results stay there.
 
@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use koko_engine::render::Renderer;
-use koko_engine::session::{Notice, Phase, Session, Status};
+use kokodoc_engine::render::Renderer;
+use kokodoc_engine::session::{Notice, Phase, Session, Status};
 
 fn wait(session: &Session, ready: impl Fn(&Status) -> bool) {
     while !ready(&session.status()) {

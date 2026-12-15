@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar};
 
-use koko_mupdf::{Document, Error, Result};
+use kokodoc_mupdf::{Document, Error, Result};
 
 use crate::edits::WRONG_PASSWORD;
 use crate::pages::FileId;

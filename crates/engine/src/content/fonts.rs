@@ -8,8 +8,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
 
-use koko_mupdf::sysfont::{Face, system_fonts};
-use koko_mupdf::{Document, Error, Font, FontFile, Glyph, Obj, Result};
+use kokodoc_mupdf::sysfont::{Face, system_fonts};
+use kokodoc_mupdf::{Document, Error, Font, FontFile, Glyph, Obj, Result};
 
 use super::edit::scope_resources;
 use super::model::*;

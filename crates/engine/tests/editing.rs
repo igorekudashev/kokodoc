@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{Opened, book, on_disk, temp};
-use koko_engine::pdf::{Document, Encryption, SaveOptions};
-use koko_engine::render::Renderer;
-use koko_engine::search::Query;
-use koko_engine::session::{Action, Notice, Phase, Session};
+use kokodoc_engine::pdf::{Document, Encryption, SaveOptions};
+use kokodoc_engine::render::Renderer;
+use kokodoc_engine::search::Query;
+use kokodoc_engine::session::{Action, Notice, Phase, Session};
 
 fn pages(numbers: &[usize]) -> Vec<String> {
     numbers.iter().map(|n| format!("Page {n}")).collect()

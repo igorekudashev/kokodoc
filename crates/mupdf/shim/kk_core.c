@@ -88,7 +88,7 @@ static fz_locks_context kk_locks_context = { NULL, kk_lock, kk_unlock };
 static void kk_quiet(void *user, const char *message)
 {
 	(void)user;
-	if (getenv("KOKO_MUPDF_LOG"))
+	if (getenv("KOKODOC_MUPDF_LOG"))
 		fprintf(stderr, "mupdf: %s\n", message);
 }
 

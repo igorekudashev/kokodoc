@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use koko_mupdf::Document;
+use kokodoc_mupdf::Document;
 
 use crate::pages::{PageSource, PageTable};
 use crate::safety::Mutex;

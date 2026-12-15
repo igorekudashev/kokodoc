@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use koko_engine::pages::{PageId, PageKey};
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::session::{Notice, Phase, Session, Status};
-use koko_mupdf::{Document, Encryption, Obj, Result, SaveOptions};
+use kokodoc_engine::pages::{PageId, PageKey};
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::session::{Notice, Phase, Session, Status};
+use kokodoc_mupdf::{Document, Encryption, Obj, Result, SaveOptions};
 
 pub fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("koko-engine-tests");
+    let dir = std::env::temp_dir().join("kokodoc-engine-tests");
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }

@@ -1,4 +1,4 @@
-//! User interface of koko-pdf. The program itself is in `main.rs`; keeping everything here lets tests run
+//! User interface of kokodoc. The program itself is in `main.rs`; keeping everything here lets tests run
 //! the complete interface without a window.
 
 pub mod app;

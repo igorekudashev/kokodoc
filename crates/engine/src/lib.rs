@@ -1,4 +1,4 @@
-//! Document model, background rendering and content editing of koko-pdf, without user interface.
+//! Document model, background rendering and content editing of kokodoc, without user interface.
 //!
 //! * [`session`] - an open document as the interface sees it: commands and status;
 //! * `actor`, [`edits`], `save`, `rescue` - the document thread: history, page operations, writing files,
@@ -40,4 +40,4 @@ mod save;
 pub mod search;
 pub mod session;
 
-pub use koko_mupdf as pdf;
+pub use kokodoc_mupdf as pdf;

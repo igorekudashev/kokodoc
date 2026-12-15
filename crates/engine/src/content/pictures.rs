@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use koko_mupdf::{DisplayList, Document, Error, Matrix, Obj, Rect, Result};
+use kokodoc_mupdf::{DisplayList, Document, Error, Matrix, Obj, Rect, Result};
 
 use super::edit::{
     Editor, add_resource, append_edits, contains, matrix, outside, scope_resources, scope_resources_for_writing,

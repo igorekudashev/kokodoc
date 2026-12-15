@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar};
 
-use koko_mupdf::{Cookie, DisplayList, LIST_ANNOTS, LIST_WIDGETS, ListStats, Matrix};
+use kokodoc_mupdf::{Cookie, DisplayList, LIST_ANNOTS, LIST_WIDGETS, ListStats, Matrix};
 
 use crate::limits::limits;
 use crate::pages::PageKey;
@@ -96,7 +96,7 @@ impl Lists {
         }
     }
 
-    fn insert(&mut self, key: PageKey, list: koko_mupdf::Result<Arc<DisplayList>>) {
+    fn insert(&mut self, key: PageKey, list: kokodoc_mupdf::Result<Arc<DisplayList>>) {
         self.forget(key);
         let state = match list {
             Ok(list) => {
@@ -158,7 +158,7 @@ pub struct Renderer {
 impl Renderer {
     /// `wake` is called from worker threads when there is something new to show.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        koko_mupdf::set_store_limit(limits().store);
+        kokodoc_mupdf::set_store_limit(limits().store);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // Leave room for the interface and the document thread.
         let threads = cores.saturating_sub(2).clamp(2, 12);
@@ -228,7 +228,7 @@ impl Renderer {
     }
 
     /// Called by the document thread: the list of a page with unsaved changes is ready.
-    pub(crate) fn finish_list(&self, doc: u64, page: PageKey, list: koko_mupdf::Result<Arc<DisplayList>>) {
+    pub(crate) fn finish_list(&self, doc: u64, page: PageKey, list: kokodoc_mupdf::Result<Arc<DisplayList>>) {
         let mut state = self.queue.state.lock();
         if let Err(e) = &list {
             state.failures.insert(page, e.message.clone());

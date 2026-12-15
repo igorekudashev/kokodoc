@@ -1,6 +1,6 @@
 //! Drives the real interface without a window and saves screenshots.
 //!
-//! `cargo run --release -p koko-pdf --example ui -- [--size 1280x860] [--scale 1.0] [--dark] SCRIPT`
+//! `cargo run --release -p kokodoc --example ui -- [--size 1280x860] [--scale 1.0] [--dark] SCRIPT`
 //!
 //! The script is a text file or `-` for standard input, one command per line:
 //!
@@ -39,8 +39,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchPhase, pos2, vec2};
 use eframe::egui_wgpu;
 use egui_kittest::{Harness, kittest::Queryable, wgpu::WgpuTestRenderer};
-use koko_pdf::App;
-use koko_pdf::settings::Settings;
+use kokodoc::App;
+use kokodoc::settings::Settings;
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -61,6 +61,8 @@ fn main() {
         None | Some("-") => std::io::read_to_string(std::io::stdin()).unwrap(),
         Some(file) => std::fs::read_to_string(file).unwrap(),
     };
+    // Windows PowerShell begins UTF-8 files with a mark.
+    let script = script.trim_start_matches('\u{feff}');
     let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
     // The same as in the window; the harness would smooth pictures in its own way.
     let options = egui_wgpu::RendererOptions { dithering: false, ..Default::default() };
@@ -73,7 +75,7 @@ fn main() {
         .allow_missing_glyphs()
         .renderer(WgpuTestRenderer::with_render_options(options))
         .build_eframe(|cc| App::new(&cc.egui_ctx, Vec::new(), Settings::in_memory()));
-    let unexpected = std::env::temp_dir().join("koko-pdf-unexpected-print.pdf");
+    let unexpected = std::env::temp_dir().join("kokodoc-unexpected-print.pdf");
     harness.state_mut().prepare_print_output(unexpected);
     let mut last = Duration::ZERO;
     let mut held = Modifiers::NONE;

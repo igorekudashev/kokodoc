@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use koko_mupdf::{DocInfo, Document, Error, Matrix, OutlineItem, PageText, Point, Rect, SaveProgress};
+use kokodoc_mupdf::{DocInfo, Document, Error, Matrix, OutlineItem, PageText, Point, Rect, SaveProgress};
 
 use crate::actor::Actor;
 use crate::attachments::{self, Attachment, FileChoice, PageFile};

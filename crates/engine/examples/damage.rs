@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use koko_engine::forms::FieldValue;
-use koko_engine::images::PictureSource;
-use koko_engine::objects::{EditChar, Grouping, TextEdit, TextTarget};
-use koko_engine::pages::PageKey;
-use koko_engine::pdf::Document;
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::search::Query;
-use koko_engine::session::{Action, Notice, Phase, Session};
+use kokodoc_engine::forms::FieldValue;
+use kokodoc_engine::images::PictureSource;
+use kokodoc_engine::objects::{EditChar, Grouping, TextEdit, TextTarget};
+use kokodoc_engine::pages::PageKey;
+use kokodoc_engine::pdf::Document;
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::search::Query;
+use kokodoc_engine::session::{Action, Notice, Phase, Session};
 use shared::{Random, jobs, read, report, run_all, run_apart, settle, wait};
 
 /// Damages a file the way broken downloads, disks and programs do.
@@ -173,7 +173,7 @@ fn main() {
             _ => files.push(PathBuf::from(arg)),
         }
     }
-    let folder = std::env::temp_dir().join("koko-pdf-damage");
+    let folder = std::env::temp_dir().join("kokodoc-damage");
     std::fs::create_dir_all(&folder).unwrap();
     run_all(&jobs(&files, rounds, seed), |job| {
         let mut random = Random(job.seed);

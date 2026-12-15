@@ -1,6 +1,6 @@
 //! Checks the content editor on real files.
 //!
-//! `cargo run --release -p koko-engine --example probe -- [--lines] [--out DIR] [--pages N] FILE...`
+//! `cargo run --release -p kokodoc-engine --example probe -- [--lines] [--out DIR] [--pages N] FILE...`
 //!
 //! For every page it compares glyph positions with MuPDF's own text extraction, makes sure that laying out
 //! unchanged paragraphs changes nothing, then replaces a word in some lines and paragraphs and verifies that
@@ -10,8 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use koko_engine::content::{Editor, Frame, PageModel, TextBlock, find_blocks, find_lines, layout, read_page};
-use koko_mupdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, PageInfo, Rect};
+use kokodoc_engine::content::{Editor, Frame, PageModel, TextBlock, find_blocks, find_lines, layout, read_page};
+use kokodoc_mupdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, PageInfo, Rect};
 
 const SCALE: f32 = 2.0;
 
@@ -147,7 +147,7 @@ fn try_edit(
             let inside = px >= safe.x0 && px <= safe.x1 && py >= safe.y0 && py <= safe.y1;
             if !inside && before.rgba[i..i + 4] != after.rgba[i..i + 4] {
                 report.outside += 1;
-                report.outside_area.include(koko_mupdf::Point::new(px, py));
+                report.outside_area.include(kokodoc_mupdf::Point::new(px, py));
             }
         }
     }

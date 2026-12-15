@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use koko_mupdf::sysfont::system_fonts;
-use koko_mupdf::{Document, Matrix, Point, Rect, Result};
+use kokodoc_mupdf::sysfont::system_fonts;
+use kokodoc_mupdf::{Document, Matrix, Point, Rect, Result};
 
 use super::blocks::{Align, TextBlock};
 use super::edit::{Run, RunFont, RunGlyph, TextChange, placed_like};

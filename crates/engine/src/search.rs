@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use koko_mupdf::{Document, PageText, Quad};
+use kokodoc_mupdf::{Document, PageText, Quad};
 
 use crate::pages::{PageKey, PageTable};
 use crate::safety::Mutex;

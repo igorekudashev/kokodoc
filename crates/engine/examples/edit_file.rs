@@ -1,6 +1,6 @@
 //! Edits a paragraph in a copy of a file and saves it: `edit_file SOURCE TARGET PAGE CONTAINS OLD NEW`.
-use koko_engine::content::{Editor, find_blocks, find_lines, layout, read_page};
-use koko_mupdf::Document;
+use kokodoc_engine::content::{Editor, find_blocks, find_lines, layout, read_page};
+use kokodoc_mupdf::Document;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use koko_mupdf::{Matrix, PageInfo, Rect};
+use kokodoc_mupdf::{Matrix, PageInfo, Rect};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PageKey(pub u64);

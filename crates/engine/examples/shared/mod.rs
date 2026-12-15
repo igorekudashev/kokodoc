@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use koko_engine::session::{Session, Status};
+use kokodoc_engine::session::{Session, Status};
 
 /// Small pseudo-random generator (xorshift), so that every run can be repeated.
 pub struct Random(pub u64);
@@ -85,7 +85,8 @@ pub fn jobs(files: &[PathBuf], rounds: u64, seed: u64) -> Vec<Job> {
     jobs
 }
 
-/// Runs jobs in parallel and counts the outcomes by their first words.
+/// Runs jobs in parallel and counts the outcomes by their first words. The process ends with an error if there was a
+/// problem.
 pub fn run_all(jobs: &[Job], run: impl Fn(&Job) -> String + Sync) {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(BTreeMap::<String, usize>::new());
@@ -99,7 +100,11 @@ pub fn run_all(jobs: &[Job], run: impl Fn(&Job) -> String + Sync) {
             });
         }
     });
-    println!("{:?}", results.into_inner().unwrap());
+    let results = results.into_inner().unwrap();
+    println!("{results:?}");
+    if results.keys().any(|outcome| outcome.starts_with("PROBLEM")) {
+        std::process::exit(1);
+    }
 }
 
 /// Starts this program again as `... --use FILE SEED` and describes how that ended.

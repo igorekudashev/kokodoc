@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use koko_mupdf::{Document, Error, Obj, Result};
+use kokodoc_mupdf::{Document, Error, Obj, Result};
 
 use crate::edits::A4;
 

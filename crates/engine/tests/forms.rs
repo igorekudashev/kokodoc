@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use common::{Opened, build, dict, numbers, save, temp};
-use koko_engine::forms::{Field, FieldKind, FieldValue};
-use koko_engine::pdf::{Document, Obj};
-use koko_engine::session::{Action, PageDetails};
+use kokodoc_engine::forms::{Field, FieldKind, FieldValue};
+use kokodoc_engine::pdf::{Document, Obj};
+use kokodoc_engine::session::{Action, PageDetails};
 
 /// Adds a box for a field to a page and returns it.
 fn widget<'d>(doc: &'d Document, page: usize, rect: [f32; 4], more: &[(&str, Obj<'d>)]) -> Obj<'d> {

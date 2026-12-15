@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Key, RichText, Ui};
-use koko_engine::pages::{PageId, PageKey, PageTable};
-use koko_engine::pdf::{Point, Quad};
-use koko_engine::search::{Place, Query, Search};
-use koko_engine::session::{Session, Status};
+use kokodoc_engine::pages::{PageId, PageKey, PageTable};
+use kokodoc_engine::pdf::{Point, Quad};
+use kokodoc_engine::search::{Place, Query, Search};
+use kokodoc_engine::session::{Session, Status};
 
 use crate::edit::EditMode;
 use crate::sidebar::{Contents, Panel, Thumbnails};

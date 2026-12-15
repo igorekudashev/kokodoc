@@ -7,8 +7,8 @@ macro_rules! embed {
     ($data:ident, $size:ident, $file:literal) => {
         #[allow(non_upper_case_globals)]
         #[unsafe(no_mangle)]
-        pub static $data: [u8; include_bytes!(concat!(env!("KOKO_MUPDF_SRC"), "/resources/fonts/urw/", $file)).len()] =
-            *include_bytes!(concat!(env!("KOKO_MUPDF_SRC"), "/resources/fonts/urw/", $file));
+        pub static $data: [u8; include_bytes!(concat!(env!("KOKODOC_MUPDF_SRC"), "/resources/fonts/urw/", $file))
+            .len()] = *include_bytes!(concat!(env!("KOKODOC_MUPDF_SRC"), "/resources/fonts/urw/", $file));
         #[allow(non_upper_case_globals)]
         #[unsafe(no_mangle)]
         pub static $size: u32 = $data.len() as u32;

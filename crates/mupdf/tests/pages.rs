@@ -3,7 +3,7 @@
 mod common;
 
 use common::{full_save, raw_pdf, temp};
-use koko_mupdf::{Document, LIST_ANNOTS, Result};
+use kokodoc_mupdf::{Document, LIST_ANNOTS, Result};
 
 /// Four pages below two branches of the page tree. Page N says "<name>-N"; the text "hidden" lies on a layer
 /// that is switched off. Pages 3 and 4 inherit a rotation.
@@ -182,7 +182,7 @@ fn some_pages_bring_only_their_bookmarks() {
 
 #[test]
 fn a_complete_save_forgets_removed_pages() {
-    let plain = koko_mupdf::SaveOptions { garbage: 2, compress: false, ..full_save() };
+    let plain = kokodoc_mupdf::SaveOptions { garbage: 2, compress: false, ..full_save() };
     let (path, target) = (temp("forget.pdf"), temp("forgotten.pdf"));
     book("A").save_full(&path, &plain, None).unwrap();
     let doc = Document::open(&path).unwrap();
@@ -256,7 +256,7 @@ fn long_contents_arrive_complete() {
         let page = other.page_object(0).unwrap();
         let text = content(length);
         page.set("Contents", &other.add_stream(text.as_bytes(), None, false).unwrap()).unwrap();
-        let plain = koko_mupdf::SaveOptions { compress: false, ..full_save() };
+        let plain = kokodoc_mupdf::SaveOptions { compress: false, ..full_save() };
         other.save_full(&other_path, &plain, None).unwrap();
 
         let doc = Document::open(&path).unwrap();
@@ -284,7 +284,7 @@ fn large_operations_stay_fast() {
         doc.copy_pages(n, &copies, None, &[0, 1, 2, 3].repeat(64), "more").unwrap();
     }
     let path = temp("many.pdf");
-    doc.save_full(&path, &koko_mupdf::SaveOptions { garbage: 2, ..full_save() }, None).unwrap();
+    doc.save_full(&path, &kokodoc_mupdf::SaveOptions { garbage: 2, ..full_save() }, None).unwrap();
     let many = Document::open(&path).unwrap();
     let doc = Document::open(&path).unwrap();
     doc.enable_journal().unwrap();

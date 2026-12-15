@@ -17,7 +17,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=patches.rs");
     println!("cargo:rerun-if-changed=shim");
-    println!("cargo:rerun-if-changed={}", mupdf.join(".koko-version").display());
+    println!("cargo:rerun-if-changed={}", mupdf.join(".kokodoc-version").display());
 
     let Ok(lists) = fs::read_to_string(&makelists) else {
         panic!(
@@ -25,7 +25,7 @@ fn main() {
             makelists.display()
         );
     };
-    println!("cargo:rustc-env=KOKO_MUPDF_SRC={}", mupdf.display());
+    println!("cargo:rustc-env=KOKODOC_MUPDF_SRC={}", mupdf.display());
 
     let lib = |name: &str| Library { root: &mupdf, lists: &lists, name: name.to_owned() };
 

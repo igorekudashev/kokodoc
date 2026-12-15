@@ -7,10 +7,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{self, ComboBox, Context, DragValue, Key, RichText, TextEdit, Ui, vec2};
-use koko_engine::pages::PageId;
-use koko_engine::print::{PrintJob, Scaling};
-use koko_engine::printer::{PrinterList, PrinterSetup, printers};
-use koko_engine::safety::Mutex;
+use kokodoc_engine::pages::PageId;
+use kokodoc_engine::print::{PrintJob, Scaling};
+use kokodoc_engine::printer::{PrinterList, PrinterSetup, printers};
+use kokodoc_engine::safety::Mutex;
 
 use crate::messages;
 use crate::theme::{self, ACCENT};

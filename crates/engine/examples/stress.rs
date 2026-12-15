@@ -13,18 +13,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use koko_engine::attachments::FileChoice;
-use koko_engine::content::Align;
-use koko_engine::content::fonts::face_id;
-use koko_engine::forms::{FieldKind, FieldValue};
-use koko_engine::images::PictureSource;
-use koko_engine::objects::{EditChar, Grouping, PageObjects, Shape, TextEdit, TextTarget};
-use koko_engine::pages::{PageEntry, PageId, PageKey};
-use koko_engine::pdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, Point};
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::search::Query;
-use koko_engine::session::{Notice, Phase, Session, unsaved};
-use koko_mupdf::sysfont::system_fonts;
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::content::Align;
+use kokodoc_engine::content::fonts::face_id;
+use kokodoc_engine::forms::{FieldKind, FieldValue};
+use kokodoc_engine::images::PictureSource;
+use kokodoc_engine::objects::{EditChar, Grouping, PageObjects, Shape, TextEdit, TextTarget};
+use kokodoc_engine::pages::{PageEntry, PageId, PageKey};
+use kokodoc_engine::pdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, Point};
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::search::Query;
+use kokodoc_engine::session::{Notice, Phase, Session, unsaved};
+use kokodoc_mupdf::sysfont::system_fonts;
 use shared::{Random, jobs, read, report, run_all, run_apart, settle, wait};
 
 /// The longer side of the pictures that are compared.
@@ -50,7 +50,7 @@ impl Look {
     }
 
     fn of(doc: &Document, index: usize) -> Result<Self, String> {
-        let error = |e: koko_engine::pdf::Error| e.message;
+        let error = |e: kokodoc_engine::pdf::Error| e.message;
         let info = doc.page_info(index).map_err(error)?;
         let (scale, size) = Self::measure(info.width, info.height);
         let list = doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None).map_err(error)?;
@@ -545,7 +545,7 @@ pub fn use_file(
     others: Vec<PathBuf>,
     keep: Option<&Path>,
 ) -> Result<String, String> {
-    let folder = std::env::temp_dir().join("koko-pdf-stress").join(format!("{seed:016x}"));
+    let folder = std::env::temp_dir().join("kokodoc-stress").join(format!("{seed:016x}"));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let copy = folder.join("original.pdf");
     std::fs::copy(file, &copy).map_err(|e| e.to_string())?;
@@ -641,7 +641,7 @@ fn main() {
     run_all(&jobs(&files, rounds, seed), |job| {
         let outcome = run_apart(&job.file, job.seed, &more);
         if outcome.starts_with("PROBLEM") {
-            println!("{outcome}\n   {} --use SEED {}", job.file.display(), job.seed);
+            println!("{outcome}\n   --use {} {}", job.file.display(), job.seed);
         }
         outcome
     });

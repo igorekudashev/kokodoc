@@ -137,7 +137,7 @@ static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
             Replace(
                 1,
                 "\t\tdiscard_journal_entries(ctx, doc->journal->current ? &doc->journal->current->next : &doc->journal->head);\n",
-                "\t\t/* koko: not before the operation is complete. */\n",
+                "\t\t/* kokodoc: not before the operation is complete. */\n",
             ),
             Replace(
                 1,
@@ -205,7 +205,7 @@ static void kk_see(fz_context *ctx, pdf_journal_entry *entry, int num)
         edits: &[Replace(
             1,
             "\t\t\t\tif (pdf_signature_is_signed(ctx, annot->page->doc, annot->obj))\n",
-            "\t\t\t\t/* koko: the same for empty ones. */\n",
+            "\t\t\t\t/* kokodoc: the same for empty ones. */\n",
         )],
     },
     //

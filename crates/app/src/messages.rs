@@ -1,6 +1,6 @@
 //! Explanations of technical errors in plain language.
 
-use koko_engine::session::Action;
+use kokodoc_engine::session::Action;
 
 /// "1 страница", "2 страницы", "5 страниц".
 pub fn page_count(n: usize) -> String {
@@ -102,7 +102,7 @@ pub fn explain(reason: &str) -> String {
         return text.to_owned();
     }
     let known = [
-        ("internal error", "Внутренняя ошибка программы, подробности — в koko-pdf-crash.log."),
+        ("internal error", "Внутренняя ошибка программы. Повторите действие; если не поможет, сохраните документ."),
         ("changed by another program", "Файл изменила другая программа. Сохраните документ под новым именем."),
         ("saving was cancelled", "Сохранение отменено."),
         ("the document has no pages", "В документе нет ни одной страницы."),

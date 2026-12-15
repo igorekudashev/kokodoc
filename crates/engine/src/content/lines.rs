@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use koko_mupdf::{Point, Quad, Rect};
+use kokodoc_mupdf::{Point, Quad, Rect};
 
 use super::model::PageModel;
 

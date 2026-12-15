@@ -6,10 +6,10 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use koko_engine::pages::{PageId, PageKey, PageTable};
-use koko_engine::pdf::{Point, Quad};
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::session::{PageLink, Session, Status};
+use kokodoc_engine::pages::{PageId, PageKey, PageTable};
+use kokodoc_engine::pdf::{Point, Quad};
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::session::{PageLink, Session, Status};
 
 use crate::commands::UiCommand;
 use crate::edit::EditMode;
@@ -188,7 +188,7 @@ impl PageView {
     }
 
     /// Makes a part of a page visible without moving more than necessary.
-    pub fn reveal(&mut self, page: usize, area: &koko_engine::pdf::Rect) {
+    pub fn reveal(&mut self, page: usize, area: &kokodoc_engine::pdf::Rect) {
         let top = self.column.top(page, self.zoom);
         let (y0, y1) = (top + f64::from(area.y0 * self.zoom), top + f64::from(area.y1 * self.zoom));
         let (view, height) = (self.y.destination(), f64::from(self.area.height()));
@@ -298,7 +298,8 @@ impl PageView {
             return;
         }
         let top = (!self.column.is_empty()).then(|| {
-            let page = self.column.page_at(self.y.offset, self.zoom);
+            // The first page that can be seen. At the edge there may be just a gap: the page above it is out of sight.
+            let page = self.column.page_at(self.y.offset + GAP, self.zoom);
             (page, self.pages.entries[page].id, self.y.offset - self.column.top(page, self.zoom))
         });
         let old = std::mem::replace(&mut self.pages, status.pages.clone());
@@ -722,6 +723,51 @@ impl PageView {
             && !link.uri.is_empty()
         {
             actions.push(ViewAction::OpenUrl(link.uri.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kokodoc_engine::pages::PageEntry;
+    use kokodoc_engine::pdf::{DocInfo, PageInfo};
+    use kokodoc_engine::session::Phase;
+
+    fn status(entries: &[PageEntry], revision: u64) -> Status {
+        Status {
+            phase: Phase::Ready,
+            path: None,
+            info: DocInfo::default(),
+            pages: Arc::new(PageTable { entries: entries.to_vec() }),
+            outline: Arc::default(),
+            files: Arc::default(),
+            modified: false,
+            needs_name: false,
+            signed: false,
+            undo: None,
+            redo: None,
+            busy: None,
+            printing: None,
+            revision,
+        }
+    }
+
+    #[test]
+    fn the_page_on_screen_stays_when_the_order_changes() {
+        let page = |_| PageEntry::new(&PageInfo { width: 500.0, height: 700.0, ..Default::default() });
+        let mut entries: Vec<PageEntry> = (0..9).map(page).collect();
+        let mut view = PageView::default();
+        view.update_pages(&status(&entries, 1));
+        // Not only when a part of the page is above the edge, but also right after going to it.
+        for down in [0.0, 300.0] {
+            view.go_to(2, down);
+            entries.reverse();
+            view.update_pages(&status(&entries, view.revision + 1));
+            let distance = view.column.top(6, view.zoom) - view.y.offset;
+            assert!((distance - GAP / 2.0 + f64::from(down * view.zoom)).abs() < 1e-3, "{down}: {distance}");
+            entries.reverse();
+            view.update_pages(&status(&entries, view.revision + 1));
         }
     }
 }

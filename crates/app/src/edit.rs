@@ -12,12 +12,12 @@ use eframe::egui::{
     self, Color32, CursorIcon, Event, ImeEvent, Key, Painter, PointerButton, Pos2, Rect, Response, Shape as EguiShape,
     Stroke, Ui, pos2, vec2,
 };
-use koko_engine::content::Align;
-use koko_engine::objects::{Grouping, PageObjects, Picture, Shape, Text, TextLine, TextTarget, unit_quad};
-use koko_engine::pages::{Layers, PageId, PageKey, Thing};
-use koko_engine::pdf::sysfont::{system_fonts, system_fonts_if_ready};
-use koko_engine::pdf::{Matrix, Point, Quad};
-use koko_engine::session::{Session, Status};
+use kokodoc_engine::content::Align;
+use kokodoc_engine::objects::{Grouping, PageObjects, Picture, Shape, Text, TextLine, TextTarget, unit_quad};
+use kokodoc_engine::pages::{Layers, PageId, PageKey, Thing};
+use kokodoc_engine::pdf::sysfont::{system_fonts, system_fonts_if_ready};
+use kokodoc_engine::pdf::{Matrix, Point, Quad};
+use kokodoc_engine::session::{Session, Status};
 
 use crate::pagemenu::Editing;
 use crate::theme::ACCENT;

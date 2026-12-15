@@ -6,9 +6,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use common::{book, temp};
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::search::{Place, Query};
-use koko_engine::session::{Phase, Session};
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::search::{Place, Query};
+use kokodoc_engine::session::{Phase, Session};
 
 fn open(path: &std::path::Path) -> (Renderer, Session) {
     let renderer = Renderer::new(|| {});

@@ -13,10 +13,10 @@ use eframe::egui::{
     self, Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, epaint::Vertex, pos2,
     vec2,
 };
-use koko_engine::limits::limits;
-use koko_engine::pages::{PageEntry, PageId, PageKey, Thing};
-use koko_engine::pdf::{Matrix, Point, Rect as Area};
-use koko_engine::render::{PageWeight, Renderer, Tile, TileId};
+use kokodoc_engine::limits::limits;
+use kokodoc_engine::pages::{PageEntry, PageId, PageKey, Thing};
+use kokodoc_engine::pdf::{Matrix, Point, Rect as Area};
+use kokodoc_engine::render::{PageWeight, Renderer, Tile, TileId};
 
 /// Uploading more per frame would make scrolling stutter.
 const UPLOAD_PER_FRAME: usize = 24 << 20;
@@ -43,7 +43,7 @@ pub struct Lift {
     /// The page before the change.
     pub original: PageKey,
     pub thing: Thing,
-    /// See [`koko_engine::pages::Layers::place`].
+    /// See [`kokodoc_engine::pages::Layers::place`].
     pub place: Matrix,
 }
 

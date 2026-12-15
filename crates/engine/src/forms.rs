@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use koko_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
+use kokodoc_mupdf::{Document, Error, Matrix, Obj, Rect, Result};
 
 use crate::content::FontBook;
 use crate::fieldlook::{self, Contents};

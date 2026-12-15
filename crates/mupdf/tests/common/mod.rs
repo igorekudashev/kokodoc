@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use koko_mupdf::{Document, Encryption, SaveOptions};
+use kokodoc_mupdf::{Document, Encryption, SaveOptions};
 
 /// A one-page document showing "Hello" in Helvetica and a black square.
 pub fn sample() -> Document {
@@ -56,7 +56,7 @@ pub fn raw_pdf(objects: &[String]) -> Document {
 }
 
 pub fn temp(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("koko-mupdf-tests");
+    let dir = std::env::temp_dir().join("kokodoc-mupdf-tests");
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name)
 }

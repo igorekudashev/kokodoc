@@ -15,7 +15,9 @@ public static class Win {
 }
 "@
 $root = Split-Path -Parent $PSScriptRoot
-if (-not $Exe) { $Exe = Join-Path $root "target\release\koko-pdf.exe" }
+if (-not $Exe) { $Exe = Join-Path $root "target\release\kokodoc.exe" }
+# The settings of the user stay as they are.
+$env:KOKODOC_HOME = Join-Path $root "testdata\generated\home"
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $p = if ($File) { Start-Process $Exe -ArgumentList "`"$File`"" -PassThru } else { Start-Process $Exe -PassThru }
 while (-not $p.HasExited -and $p.MainWindowHandle -eq 0 -and $watch.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 10; $p.Refresh() }

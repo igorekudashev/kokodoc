@@ -1614,32 +1614,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "koko-engine"
+name = "kokodoc"
+version = "1.0.0"
+dependencies = [
+ "eframe",
+ "egui_kittest",
+ "kokodoc-engine",
+ "rfd",
+ "winresource",
+]
+
+[[package]]
+name = "kokodoc-engine"
 version = "1.0.0"
 dependencies = [
  "image-webp",
- "koko-mupdf",
+ "kokodoc-mupdf",
  "png",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "koko-mupdf"
+name = "kokodoc-mupdf"
 version = "1.0.0"
 dependencies = [
  "cc",
  "mimalloc",
-]
-
-[[package]]
-name = "koko-pdf"
-version = "1.0.0"
-dependencies = [
- "eframe",
- "egui_kittest",
- "koko-engine",
- "rfd",
- "winresource",
 ]
 
 [[package]]

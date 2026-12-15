@@ -8,11 +8,11 @@ use eframe::egui::{
     containers::menu::{MenuButton, MenuConfig},
     vec2,
 };
-use koko_engine::content::Align;
-use koko_engine::objects::Grouping;
-use koko_engine::pdf::sysfont::{SystemFonts, system_fonts_if_ready};
-use koko_engine::pdf::{Matrix, Point};
-use koko_engine::session::Session;
+use kokodoc_engine::content::Align;
+use kokodoc_engine::objects::Grouping;
+use kokodoc_engine::pdf::sysfont::{SystemFonts, system_fonts_if_ready};
+use kokodoc_engine::pdf::{Matrix, Point};
+use kokodoc_engine::session::Session;
 
 use super::EditMode;
 use crate::commands::UiCommand;

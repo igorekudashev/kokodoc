@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use koko_engine::content::fonts::face_id;
-use koko_engine::content::{Align, FaceId};
-use koko_engine::objects::{Draft, EditChar, Shape, Text, TextEdit, TextLine, TextTarget};
-use koko_engine::pages::PageId;
-use koko_engine::pdf::Point;
-use koko_engine::pdf::sysfont::system_fonts;
+use kokodoc_engine::content::fonts::face_id;
+use kokodoc_engine::content::{Align, FaceId};
+use kokodoc_engine::objects::{Draft, EditChar, Shape, Text, TextEdit, TextLine, TextTarget};
+use kokodoc_engine::pages::PageId;
+use kokodoc_engine::pdf::Point;
+use kokodoc_engine::pdf::sysfont::system_fonts;
 
 /// Look of characters as the user sees it.
 #[derive(Clone, Debug, PartialEq)]
@@ -272,7 +272,7 @@ impl Typing {
     }
 
     /// Parts of lines that are selected.
-    pub fn selection_shapes(&self) -> Vec<koko_engine::pdf::Quad> {
+    pub fn selection_shapes(&self) -> Vec<kokodoc_engine::pdf::Quad> {
         let (caret, anchor) = self.visible_caret();
         let range = caret.min(anchor)..caret.max(anchor);
         let mut quads = Vec::new();

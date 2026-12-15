@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use koko_mupdf::{Document, Encryption, Error, Result, SaveOptions, SaveProgress};
+use kokodoc_mupdf::{Document, Encryption, Error, Result, SaveOptions, SaveProgress};
 
 use crate::actor::Actor;
 use crate::attachments::{self, FileChoice};
@@ -83,7 +83,7 @@ const SAVE_STACK: usize = 256 << 20;
 /// out.
 pub(crate) fn rewrite(doc: Document, password: Option<String>) -> Result<(TempFile, Source, Document)> {
     doc.repair()?;
-    let repaired = TempFile::near(&std::env::temp_dir().join("koko-pdf"));
+    let repaired = TempFile::near(&std::env::temp_dir().join("kokodoc"));
     let options = SaveOptions { garbage: 1, use_object_streams: false, ..complete() };
     let file = repaired.path().to_owned();
     let thread = std::thread::Builder::new().name("repair".into()).stack_size(SAVE_STACK);

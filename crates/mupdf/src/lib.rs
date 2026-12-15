@@ -1,4 +1,4 @@
-//! Safe wrapper around the parts of MuPDF used by koko-pdf.
+//! Safe wrapper around the parts of MuPDF used by kokodoc.
 //!
 //! Threading model (see AGENTS.md, section about threads):
 //! * every thread uses its own `fz_context`, cloned on first use from one global context, so fonts,

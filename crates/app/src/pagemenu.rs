@@ -1,9 +1,9 @@
 //! The menu of the right mouse button on a page.
 
 use eframe::egui::{self, RichText, Ui};
-use koko_engine::pages::PageId;
-use koko_engine::pdf::Point;
-use koko_engine::session::PageLink;
+use kokodoc_engine::pages::PageId;
+use kokodoc_engine::pdf::Point;
+use kokodoc_engine::session::PageLink;
 
 use crate::commands::UiCommand;
 use crate::theme::{self, icon};
@@ -60,7 +60,7 @@ pub fn show(ui: &mut Ui, under: &Under, marked: bool, page_number: Option<usize>
         ui.separator();
     }
     if let (Some((index, name)), Some((page, _))) = (&under.file, under.place) {
-        let file = koko_engine::attachments::FileChoice::OnPage(page, *index);
+        let file = kokodoc_engine::attachments::FileChoice::OnPage(page, *index);
         item(ui, icon::SAVE, "Сохранить прикреплённый файл…", "", true, UiCommand::SaveFile(file, name.clone()));
         ui.separator();
     }

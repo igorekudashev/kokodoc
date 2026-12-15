@@ -3,7 +3,7 @@
 mod common;
 
 use common::{add_page, full_save, sample, temp};
-use koko_mupdf::{Document, Encryption, SaveOptions, SaveProgress};
+use kokodoc_mupdf::{Document, Encryption, SaveOptions, SaveProgress};
 
 #[test]
 fn repeated_saves_only_append() {

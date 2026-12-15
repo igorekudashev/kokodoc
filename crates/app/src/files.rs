@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{Context, Pos2, pos2};
-use koko_engine::attachments::FileChoice;
-use koko_engine::pages::{PageId, PageKey};
-use koko_engine::pdf::Point;
-use koko_engine::safety::Mutex;
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::pages::{PageId, PageKey};
+use kokodoc_engine::pdf::Point;
+use kokodoc_engine::safety::Mutex;
 
 /// What a file dialog is for. `tab` is the number of the document's session.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,7 +1,7 @@
 //! What happens after a mistake in the program itself.
 //!
-//! Every panic is described in `koko-pdf-crash.log` next to the program. Usually it costs one command or one
-//! frame and the program goes on (see [`koko_engine::safety`]). If the window cannot go on, copies of all
+//! Every panic is described in `crash.log` next to the settings. Usually it costs one command or one
+//! frame and the program goes on (see [`kokodoc_engine::safety`]). If the window cannot go on, copies of all
 //! documents with unsaved changes are written first.
 
 use std::io::Write;
@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use koko_engine::safety::is_guarded;
-use koko_engine::session::unsaved;
+use kokodoc_engine::safety::is_guarded;
+use kokodoc_engine::session::unsaved;
 
-const LOG: &str = "koko-pdf-crash.log";
+use crate::settings;
+
 const MAX_LOG: u64 = 1 << 20;
 /// Time for writing the copy of one document, and of all of them.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -31,9 +32,13 @@ pub fn watch() {
     }));
 }
 
+fn log_file() -> Option<PathBuf> {
+    Some(settings::folder()?.join("crash.log"))
+}
+
 fn log(text: &str) {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let path = exe.with_file_name(LOG);
+    let Some(path) = log_file() else { return };
+    let _ = path.parent().map(std::fs::create_dir_all);
     let is_long = std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG);
     let mut options = std::fs::OpenOptions::new();
     let file = options.create(true).append(!is_long).write(true).truncate(is_long).open(path);
@@ -41,7 +46,7 @@ fn log(text: &str) {
         let thread = std::thread::current();
         let _ = write!(
             file,
-            "koko-pdf {}, thread {}\r\n{text}\r\n\r\n",
+            "kokodoc {}, thread {}\r\n{text}\r\n\r\n",
             env!("CARGO_PKG_VERSION"),
             thread.name().unwrap_or("?")
         );
@@ -69,7 +74,9 @@ pub fn give_up() -> ! {
         }
         Err(_) => text += "\n\nНесохранённые изменения записать не удалось.",
     }
-    text += &format!("\n\nПодробности об ошибке — в файле {LOG} рядом с программой.");
+    if let Some(file) = log_file() {
+        text += &format!("\n\nПодробности об ошибке:\n{}", file.display());
+    }
     show_message(&text);
     std::process::exit(1)
 }
@@ -80,7 +87,7 @@ struct Copy {
 }
 
 fn write_copies() -> Vec<Copy> {
-    let write = |document: &koko_engine::session::Unsaved| {
+    let write = |document: &kokodoc_engine::session::Unsaved| {
         let original = document.path();
         let name = |path: &Path| path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let name = original.as_deref().map_or_else(|| "Новый документ".to_owned(), name);
@@ -112,7 +119,7 @@ pub fn show_message(text: &str) {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     const ERROR_ICON: u32 = 0x10;
     const ABOVE_OTHER_WINDOWS: u32 = 0x4_0000;
-    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("koko-pdf").as_ptr(), ERROR_ICON | ABOVE_OTHER_WINDOWS) };
+    unsafe { MessageBoxW(0, wide(text).as_ptr(), wide("kokodoc").as_ptr(), ERROR_ICON | ABOVE_OTHER_WINDOWS) };
 }
 
 #[cfg(test)]
@@ -121,7 +128,7 @@ mod tests {
 
     #[test]
     fn copies_do_not_replace_files() {
-        let folder = std::env::temp_dir().join("koko-pdf-names");
+        let folder = std::env::temp_dir().join("kokodoc-names");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         let first = free_name(&folder, "Отчёт");

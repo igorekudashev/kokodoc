@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, MutexGuard, PoisonError};
 
-use koko_mupdf::{Error, Result};
+use kokodoc_mupdf::{Error, Result};
 
 /// Message of the errors that stand for a panic.
 pub const INTERNAL: &str = "internal error";

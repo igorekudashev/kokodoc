@@ -1,14 +1,15 @@
 [package]
-name = "koko-mupdf"
-description = "MuPDF built from source plus a thin safe wrapper used by koko-pdf"
+name = "kokodoc-mupdf"
+description = "MuPDF built from source plus a thin safe wrapper used by kokodoc"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-links = "koko_mupdf"
+links = "kokodoc_mupdf"
 
 [lib]
-name = "koko_mupdf"
+name = "kokodoc_mupdf"
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }

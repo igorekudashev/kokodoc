@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use koko_mupdf::{Document, Font, Matrix, Obj, Point, Quad, Rect, Result};
+use kokodoc_mupdf::{Document, Font, Matrix, Obj, Point, Quad, Rect, Result};
 
 use super::lexer::{Lexer, Op, Operand};
 use super::model::*;
@@ -594,7 +594,7 @@ impl<'d> Interpreter<'d> {
 }
 
 /// Ascender and descender as fractions of the font size; damaged fonts get typical values.
-pub fn line_metrics(info: &koko_mupdf::FontInfo) -> (f32, f32) {
+pub fn line_metrics(info: &kokodoc_mupdf::FontInfo) -> (f32, f32) {
     let (mut ascent, mut descent) = (info.ascent, info.descent);
     if !(0.3..=1.6).contains(&ascent) {
         ascent = 0.8;

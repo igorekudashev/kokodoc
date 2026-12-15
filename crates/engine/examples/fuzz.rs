@@ -9,11 +9,11 @@ mod shared;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use koko_engine::content::{
+use kokodoc_engine::content::{
     Align, CharStyle, Editor, Frame, NewChar, PageModel, TextBlock, find_blocks, find_lines, layout, read_page,
 };
-use koko_mupdf::sysfont::system_fonts;
-use koko_mupdf::{Document, LIST_ANNOTS, Matrix, Point};
+use kokodoc_mupdf::sysfont::system_fonts;
+use kokodoc_mupdf::{Document, LIST_ANNOTS, Matrix, Point};
 use shared::Random;
 
 fn letters(text: impl IntoIterator<Item = char>) -> String {

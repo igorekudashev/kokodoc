@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::{egui, egui_wgpu, wgpu};
-use koko_pdf::settings::Settings;
-use koko_pdf::{App, crash};
+use kokodoc::settings::Settings;
+use kokodoc::{App, crash};
 
 fn main() {
     crash::watch();
@@ -20,7 +20,7 @@ fn main() {
         let (files, settings) = (files.clone(), settings.clone());
         let options = window(&settings, graphics(backends));
         let create = move |cc: &eframe::CreationContext| App::new(&cc.egui_ctx, files, settings);
-        match eframe::run_native("koko-pdf", options, Box::new(|cc| Ok(Box::new(create(cc))))) {
+        match eframe::run_native("kokodoc", options, Box::new(|cc| Ok(Box::new(create(cc))))) {
             Ok(()) => return,
             Err(e) => problem = e.to_string(),
         }
@@ -32,8 +32,8 @@ fn window(settings: &Settings, wgpu_options: egui_wgpu::WgpuConfiguration) -> ef
     let (width, height) = settings.window.unwrap_or((1280.0, 860.0));
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("koko-pdf")
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/koko-pdf.png")).unwrap_or_default())
+            .with_title("kokodoc")
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/kokodoc.png")).unwrap_or_default())
             .with_inner_size([width, height])
             .with_min_inner_size([560.0, 400.0])
             .with_maximized(settings.maximized),
@@ -51,7 +51,7 @@ fn graphics(backends: wgpu::Backends) -> egui_wgpu::WgpuConfiguration {
     // The card that the main screen is connected to: there is no need to wake up another one.
     setup.power_preference = wgpu::PowerPreference::None;
     // For tests: the way the program works on a computer without a graphics card.
-    if std::env::var_os("KOKO_PDF_SOFTWARE").is_some() {
+    if std::env::var_os("KOKODOC_SOFTWARE").is_some() {
         setup.native_adapter_selector = Some(Arc::new(|adapters, _| {
             let software = adapters.iter().find(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
             software.cloned().ok_or_else(|| "there is no software renderer".to_owned())

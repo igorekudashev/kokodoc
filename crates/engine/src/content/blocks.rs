@@ -5,7 +5,7 @@
 //! the next one ends its paragraph. When in doubt lines stay separate: editing a line that is part of
 //! something larger is harmless, while flowing unrelated lines together is not.
 
-use koko_mupdf::{Point, Quad, Rect};
+use kokodoc_mupdf::{Point, Quad, Rect};
 
 use super::lines::Line;
 use super::model::*;

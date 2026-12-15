@@ -5,10 +5,10 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{Opened, book, temp};
-use koko_engine::pdf::{Document, Matrix};
-use koko_engine::print::{PrintJob, Scaling};
-use koko_engine::printer::printers;
-use koko_engine::session::Notice;
+use kokodoc_engine::pdf::{Document, Matrix};
+use kokodoc_engine::print::{PrintJob, Scaling};
+use kokodoc_engine::printer::printers;
+use kokodoc_engine::session::Notice;
 
 const PRINTER: &str = "Microsoft Print to PDF";
 

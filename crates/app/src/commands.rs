@@ -1,9 +1,9 @@
 //! Everything the user can ask for, whether with a button, a key or a menu.
 
-use koko_engine::attachments::FileChoice;
-use koko_engine::pages::PageId;
-use koko_engine::pdf::Point;
-use koko_engine::session::PageLink;
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::pages::PageId;
+use kokodoc_engine::pdf::Point;
+use kokodoc_engine::session::PageLink;
 
 /// Page commands concern the pages chosen in the side panel, or the page on screen if none are chosen.
 #[derive(Clone, Debug, PartialEq)]

@@ -3,8 +3,8 @@
 
 use std::ops::Range;
 
-use koko_mupdf::sysfont::system_fonts;
-use koko_mupdf::{Document, Matrix, Point, Quad, Result};
+use kokodoc_mupdf::sysfont::system_fonts;
+use kokodoc_mupdf::{Document, Matrix, Point, Quad, Result};
 
 use crate::content::fonts::face_id;
 use crate::content::{
@@ -31,7 +31,7 @@ pub struct Picture {
     /// Maps the unit square (y up) to the page.
     pub matrix: Matrix,
     /// Visible part of the picture.
-    pub visible: koko_mupdf::Rect,
+    pub visible: kokodoc_mupdf::Rect,
     /// Larger numbers are drawn later and cover what is below them.
     pub order: usize,
 }
@@ -227,7 +227,7 @@ fn look_of(page: &PageModel, show: usize) -> Look {
     let (bold, italic) = (font.info.bold, font.info.italic);
     let face =
         system_fonts().find(&font.base_font, bold, italic).or(system_fonts().find(&font.info.name, bold, italic));
-    let name = koko_mupdf::sysfont::strip_subset_tag(&font.base_font);
+    let name = kokodoc_mupdf::sysfont::strip_subset_tag(&font.base_font);
     let name = name.split([',', '-']).next().unwrap_or(name).to_owned();
     let family = face.map_or(name, |f| f.family.clone());
     let (bold, italic) = face.map_or((bold, italic), |f| (f.bold, f.italic));

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 
-use koko_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Result, SaveProgress};
+use kokodoc_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Result, SaveProgress};
 
 use crate::actor::Actor;
 use crate::pages::PageId;
@@ -253,7 +253,7 @@ impl Actor {
         let wanted: std::collections::HashSet<PageId> = job.pages.iter().copied().collect();
         let entries = self.pages.entries.iter().enumerate();
         let pages: Vec<usize> = entries.filter(|(_, e)| wanted.contains(&e.id)).map(|(i, _)| i).collect();
-        let near = std::env::temp_dir().join("koko-pdf-print");
+        let near = std::env::temp_dir().join("kokodoc-print");
         let copy = match self.snapshot(&near, &SaveProgress::default()) {
             Ok(copy) => copy,
             Err(e) => return self.fail(Action::Print, e),
@@ -262,7 +262,7 @@ impl Actor {
         progress.total.store(pages.len(), Ordering::Relaxed);
         self.shared.update(|s| s.printing = Some(progress.clone()));
         let name = self.path.as_deref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        let title = name.unwrap_or_else(|| "koko-pdf".into());
+        let title = name.unwrap_or_else(|| "kokodoc".into());
         let shared = self.shared.clone();
         let work = move || {
             let result = guarded(|| run(copy.document(), &pages, &title, job, &progress));
@@ -301,7 +301,7 @@ mod tests {
         // A wide page is turned: its upper edge is on the right side of the paper.
         let wide = place([842.0, 595.0], &SHEET, Scaling::Shrink);
         assert_eq!((wide.width, wide.height), (shrunk.width, shrunk.height));
-        let corner = wide.matrix.apply(koko_mupdf::Point::new(842.0, 0.0));
+        let corner = wide.matrix.apply(kokodoc_mupdf::Point::new(842.0, 0.0));
         assert!((corner.x - wide.width as f32).abs() < 1.0 && (corner.y - wide.height as f32).abs() < 1.0);
     }
 

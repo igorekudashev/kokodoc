@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{Opened, book, build, dict, numbers, save, temp};
-use koko_engine::attachments::FileChoice;
-use koko_engine::pdf::Document;
-use koko_engine::session::{Action, Notice, Status};
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::pdf::Document;
+use kokodoc_engine::session::{Action, Notice, Status};
 
 fn file(name: &str, contents: &[u8]) -> PathBuf {
     let path = temp(name);
@@ -36,7 +36,7 @@ fn extract(doc: &Opened, choice: FileChoice) -> Vec<u8> {
 fn files_are_attached_saved_and_removed() {
     let (path, copy) = (temp("attached.pdf"), temp("attached-copy.pdf"));
     book(&path, 2, None);
-    let data: Vec<u8> = (0..300_000u32).map(|i| (i * i % 251) as u8).collect();
+    let data: Vec<u8> = (0..300_000u64).map(|i| (i * i % 251) as u8).collect();
     let (text, table) = (file("заметка.txt", "привет".as_bytes()), file("data.bin", &data));
     let doc = Opened::file(&path);
     assert!(doc.session.status().files.is_empty());

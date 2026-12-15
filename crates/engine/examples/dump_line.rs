@@ -1,7 +1,7 @@
 //! Prints glyph positions of the lines that contain a text: `dump_line FILE PAGE TEXT [OLD NEW]`.
 //! With OLD and NEW the first such line is edited before printing.
-use koko_engine::content::{Editor, TextBlock, find_lines, layout, read_page};
-use koko_mupdf::Document;
+use kokodoc_engine::content::{Editor, TextBlock, find_lines, layout, read_page};
+use kokodoc_mupdf::Document;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

@@ -8,12 +8,12 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Key, Label, Modifiers, PointerButton, Pos2, Rect, Response, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use koko_engine::attachments::FileChoice;
-use koko_engine::pages::{PageId, PageTable};
-use koko_engine::pdf::OutlineItem;
-use koko_engine::render::{Renderer, TileId};
-use koko_engine::search::{MAX_HITS, Search};
-use koko_engine::session::{Session, Status};
+use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::pages::{PageId, PageTable};
+use kokodoc_engine::pdf::OutlineItem;
+use kokodoc_engine::render::{Renderer, TileId};
+use kokodoc_engine::search::{MAX_HITS, Search};
+use kokodoc_engine::session::{Session, Status};
 
 use crate::commands::UiCommand;
 use crate::messages;

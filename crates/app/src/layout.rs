@@ -1,6 +1,6 @@
 //! Where the pages are: one column with a constant gap between pages.
 
-use koko_engine::pages::PageTable;
+use kokodoc_engine::pages::PageTable;
 
 /// Distance between pages on screen, independent of the zoom.
 pub const GAP: f64 = 14.0;
@@ -66,8 +66,8 @@ impl Column {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use koko_engine::pages::PageEntry;
-    use koko_engine::pdf::PageInfo;
+    use kokodoc_engine::pages::PageEntry;
+    use kokodoc_engine::pdf::PageInfo;
 
     fn pages(heights: &[f32]) -> PageTable {
         let entries =
