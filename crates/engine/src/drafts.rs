@@ -320,32 +320,33 @@ impl Actor {
             DraftEdit::Picture { picture, matrix, .. } => Some((*picture, matrix.then(&from_view))),
             DraftEdit::Text(_) => None,
         };
-        if let Some(shortcut) = &mut draft.shortcut {
-            shortcut.prepare(doc, editor, index, model, change.as_ref(), place.map(|p| p.0))?;
-        }
+        // Only a faster way to the same picture: if it does not work out, the page is drawn as usual.
+        draft.shortcut = draft.shortcut.take().and_then(|mut shortcut| {
+            shortcut.prepare(doc, editor, index, model, change.as_ref(), place.map(|p| p.0)).ok()?;
+            Some(shortcut)
+        });
         let operation = doc.begin_operation("Draft")?;
-        let mut above = None;
         if let Some(change) = &change {
             editor.apply(doc, index, model, change)?;
-            if draft.shortcut.is_some() {
-                let mut area = change.bounds;
-                let removed = change.remove.iter().map(|&g| model.glyphs[g].quad.bounds());
-                removed.for_each(|r| area = area.union(&r));
-                above = Some((editor.text_alone(doc, model, change, &draft.to_view)?, area));
-            }
         } else if let Some((picture, place)) = place {
             editor.place_picture(doc, index, model, picture, &place)?;
-            if draft.shortcut.is_some() {
+        }
+        draft.shortcut = draft.shortcut.take().and_then(|mut shortcut| {
+            let (above, area) = if let Some(change) = &change {
+                let removed = change.remove.iter().map(|&g| model.glyphs[g].quad.bounds());
+                let area = removed.fold(change.bounds, |area, glyph| area.union(&glyph));
+                (editor.text_alone(doc, model, change, &draft.to_view).ok()?, area)
+            } else {
+                let (picture, place) = place?;
                 let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
                 let area = place.apply_rect(&unit).union(&model.images[picture].matrix.apply_rect(&unit));
-                above = Some((editor.picture_alone(doc, model, picture, &place, &draft.to_view)?, area));
-            }
-        }
+                (editor.picture_alone(doc, model, picture, &place, &draft.to_view).ok()?, area)
+            };
+            shortcut.show(&above, draft.to_view.apply_rect(&area));
+            Some(shortcut)
+        });
         operation.leave_open();
         draft.applied = true;
-        if let (Some(shortcut), Some((above, area))) = (&mut draft.shortcut, above) {
-            shortcut.show(&above, draft.to_view.apply_rect(&area));
-        }
         Ok(answer)
     }
 
