@@ -1,0 +1,17 @@
+//! Document model, background rendering and content editing of koko-pdf, without user interface.
+//!
+//! * [`session`] - an open document on its own thread, commands and status;
+//! * [`render`] - worker threads that draw pages;
+//! * [`readers`] - extra copies of the file for parallel reading;
+//! * [`pages`] - the list of pages and their identity;
+//! * [`search`] - finding text in the whole document;
+//! * [`content`] - understanding and changing what is on a page.
+
+pub mod content;
+pub mod pages;
+pub mod readers;
+pub mod render;
+pub mod search;
+pub mod session;
+
+pub use koko_mupdf as pdf;

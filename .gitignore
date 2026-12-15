@@ -1,0 +1,15 @@
+# Project-local tools, crate cache and downloads (see scripts/env.ps1, scripts/fetch-mupdf.ps1)
+/.tools/
+
+# MuPDF sources: downloaded by scripts/fetch-mupdf.ps1, never edited in place
+/third_party/mupdf/
+
+# Build output
+/target/
+/dist/
+
+# Large generated test files
+/testdata/generated/
+
+# Runtime data created next to a dev build
+*.log

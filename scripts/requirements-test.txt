@@ -1,0 +1,5 @@
+# Used only by tests and generators: pypdfium2 renders our files with Chrome's engine,
+# pikepdf (qpdf) checks their structure, Pillow draws test images.
+pypdfium2==5.15.2
+pikepdf==10.18.4
+pillow

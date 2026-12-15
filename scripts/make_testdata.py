@@ -1,0 +1,266 @@
+"""Generates large test files into testdata/generated/heavy (not stored in git).
+
+Usage: .tools\\venv\\Scripts\\python.exe scripts\\make_testdata.py [book] [scans] [formats] [drawing] [huge]
+Without arguments everything except "huge" is created; "huge" makes two files of more than 4 GB.
+"""
+import io
+import math
+import pathlib
+import random
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+import pikepdf
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / 'testdata' / 'generated' / 'heavy'
+EDGE = pathlib.Path(r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe')
+WORDS = ('документ система страница работа процесс решение данные проект результат метод анализ качество '
+         'производство оборудование техника материал изделие параметр значение контроль проверка измерение '
+         'расчёт нагрузка прочность температура давление скорость объём масса длина ширина высота чертёж '
+         'стандарт требование условие эксплуатация обслуживание ремонт монтаж сборка поставка договор '
+         'предприятие отдел специалист инженер руководитель организация управление развитие').split()
+LINKS = 'и в на с по для при под над без между через после перед однако поэтому также если когда чтобы'.split()
+
+
+class Writer:
+    """Writes a PDF object by object, so files of any size need little memory."""
+
+    def __init__(self, path, xref_stream=False):
+        self.file = open(path, 'wb', buffering=1 << 20)
+        self.offsets = {}
+        self.xref_stream = xref_stream
+        self.file.write(b'%PDF-1.7\n%\xe2\xe3\xcf\xd3\n')
+
+    def obj(self, number, body, stream=None):
+        self.offsets[number] = self.file.tell()
+        self.file.write(b'%d 0 obj\n' % number)
+        if stream is None:
+            self.file.write(body)
+        else:
+            self.file.write(b'<<%s/Length %d>>\nstream\n' % (body, len(stream)))
+            self.file.write(stream)
+            self.file.write(b'\nendstream')
+        self.file.write(b'\nendobj\n')
+
+    def finish(self, root):
+        size = max(self.offsets) + 1
+        start = self.file.tell()
+        if self.xref_stream:
+            self.offsets[size] = start
+            rows = b''.join(
+                (b'\x01' + self.offsets[n].to_bytes(5, 'big') + b'\0\0') if n in self.offsets else b'\0' * 8
+                for n in range(size + 1))
+            body = b'/Type/XRef/W[1 5 2]/Size %d/Root %d 0 R/Filter/FlateDecode' % (size + 1, root)
+            self.obj(size, body, zlib.compress(rows))
+        else:
+            self.file.write(b'xref\n0 %d\n0000000000 65535 f \n' % size)
+            for n in range(1, size):
+                self.file.write(b'%010d 00000 n \n' % self.offsets[n] if n in self.offsets else b'0000000000 65535 f \n')
+            self.file.write(b'trailer\n<</Size %d/Root %d 0 R>>\n' % (size, root))
+        self.file.write(b'startxref\n%d\n%%%%EOF\n' % start)
+        self.file.close()
+
+
+def sentence(rng):
+    words = []
+    for _ in range(rng.randint(6, 16)):
+        words.append(rng.choice(WORDS if rng.random() < 0.72 else LINKS))
+    return ' '.join(words).capitalize() + '.'
+
+
+def make_book(pages=10_000):
+    """Text pages printed by Edge, repeated with separate contents, page numbers and an outline."""
+    rng = random.Random(1)
+    html = ['<html lang="ru"><meta charset="utf-8"><style>@page{size:A4;margin:20mm}',
+            'body{font:11pt/1.4 "Times New Roman"}p{text-align:justify;text-indent:1em;margin:0 0 6pt}',
+            'h2{font:bold 14pt Arial}</style>']
+    for chapter in range(40):
+        html.append(f'<h2>Раздел {chapter + 1}. {rng.choice(WORDS).capitalize()} и {rng.choice(WORDS)}</h2>')
+        for _ in range(9):
+            html.append('<p>' + ' '.join(sentence(rng) for _ in range(rng.randint(4, 8))) + '</p>')
+    with tempfile.TemporaryDirectory() as tmp:
+        source, printed = pathlib.Path(tmp) / 'book.html', pathlib.Path(tmp) / 'book.pdf'
+        source.write_text('\n'.join(html), encoding='utf-8')
+        subprocess.run([EDGE, '--headless', '--disable-gpu', '--no-first-run', f'--user-data-dir={tmp}\\profile',
+                        '--no-pdf-header-footer', f'--print-to-pdf={printed}', source.as_uri()],
+                       check=True, capture_output=True)
+        for _ in range(100):
+            if printed.exists() and printed.stat().st_size:
+                break
+            time.sleep(0.1)
+        pdf = pikepdf.open(io.BytesIO(printed.read_bytes()))
+    templates = [(p.Contents.read_bytes(), p.Resources, p.MediaBox) for p in pdf.pages]
+    del pdf.pages[:]
+    helvetica = pdf.make_indirect(pikepdf.Dictionary(
+        Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica))
+    for _, resources, _ in templates:
+        resources.Font.KkNumber = helvetica
+    for n in range(pages):
+        data, resources, box = templates[n % len(templates)]
+        number = b'\nq 1 0 0 1 0 0 cm BT /KkNumber 9 Tf 280 30 Td (Page %d of %d) Tj ET Q\n' % (n + 1, pages)
+        page = pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=box, Resources=resources,
+                                  Contents=pdf.make_stream(b'q\n' + data + b'\nQ' + number))
+        pdf.pages.append(pikepdf.Page(pdf.make_indirect(page)))
+    with pdf.open_outline() as outline:
+        for part in range(0, pages, 500):
+            item = pikepdf.OutlineItem(f'Часть {part // 500 + 1}', part)
+            for chapter in range(part, min(part + 500, pages), 50):
+                item.children.append(pikepdf.OutlineItem(f'Глава {chapter // 50 + 1}. Страницы с {chapter + 1}', chapter))
+            outline.root.append(item)
+    pdf.save(OUT / 'book-10000.pdf', object_stream_mode=pikepdf.ObjectStreamMode.generate)
+
+
+def scan_image(rng, number, size=(2480, 3508), gray=False):
+    """A page of text photographed with noise, shadows and a coloured stamp."""
+    image = Image.new('RGB', size, (238, 232, 218))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.truetype(r'C:\Windows\Fonts\times.ttf', 50)
+    y = 250
+    while y < size[1] - 300:
+        line = ''
+        while draw.textlength(line, font=font) < size[0] - 620:
+            line += rng.choice(WORDS) + ' '
+        draw.text((260, y), line, font=font, fill=(40, 38, 45))
+        y += 74
+    draw.text((1100, 120), f'Скан {number}', font=font, fill=(40, 38, 45))
+    draw.ellipse((1500, 2700, 2100, 3300), outline=(60, 70, 170), width=14)
+    noise = Image.effect_noise(size, 26).convert('RGB')
+    image = Image.blend(image, noise, 0.12).filter(ImageFilter.GaussianBlur(0.7))
+    return image.convert('L') if gray else image
+
+
+def jpeg(image, quality):
+    data = io.BytesIO()
+    image.save(data, 'JPEG', quality=quality)
+    return data.getvalue()
+
+
+def write_scans(path, images, count, xref_stream=False):
+    """Pages that show one JPEG each, with an invisible text layer like recognised scans have."""
+    writer = Writer(path, xref_stream)
+    writer.obj(1, b'<</Type/Catalog/Pages 2 0 R>>')
+    writer.obj(3, b'<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>')
+    kids = []
+    for n in range(count):
+        data, (w, h) = images[n % len(images)]
+        page, contents, picture = 4 + n * 3, 5 + n * 3, 6 + n * 3
+        kids.append(b'%d 0 R' % page)
+        writer.obj(picture, b'/Type/XObject/Subtype/Image/Width %d/Height %d/ColorSpace/DeviceRGB'
+                            b'/BitsPerComponent 8/Filter/DCTDecode' % (w, h), data)
+        text = b'q 595 0 0 842 0 0 cm /Im0 Do Q\nBT 3 Tr /F1 12 Tf 60 780 Td 18 TL (Scanned page number %d) Tj ' % (n + 1)
+        text += b''.join(b"(hidden recognised line %d of the scan) ' " % i for i in range(30)) + b'ET'
+        writer.obj(contents, b'', text)
+        writer.obj(page, b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents %d 0 R'
+                         b'/Resources<</Font<</F1 3 0 R>>/XObject<</Im0 %d 0 R>>>>>>' % (contents, picture))
+    writer.obj(2, b'<</Type/Pages/Count %d/Kids[%s]>>' % (count, b' '.join(kids)))
+    writer.finish(1)
+
+
+def unique_scans(count=24, quality=93):
+    rng = random.Random(2)
+    images = []
+    for n in range(count):
+        image = scan_image(rng, n + 1)
+        images.append((jpeg(image, quality), image.size))
+    return images
+
+
+def make_scans():
+    images = unique_scans()
+    average = sum(len(d) for d, _ in images) / len(images)
+    write_scans(OUT / 'scans-1gb.pdf', images, math.ceil(1024 ** 3 / average))
+
+
+def make_huge():
+    images = unique_scans()
+    average = sum(len(d) for d, _ in images) / len(images)
+    count = math.ceil(4.4 * 1024 ** 3 / average)
+    write_scans(OUT / 'huge-table.pdf', images, count)
+    write_scans(OUT / 'huge-stream.pdf', images, count, xref_stream=True)
+
+
+def make_formats(pages=12):
+    """The same scans as JPEG 2000 and as black and white fax pages."""
+    rng = random.Random(3)
+    for name in ('jpx', 'fax'):
+        writer = Writer(OUT / f'scans-{name}.pdf')
+        writer.obj(1, b'<</Type/Catalog/Pages 2 0 R>>')
+        kids = []
+        for n in range(pages):
+            data = io.BytesIO()
+            if name == 'jpx':
+                image = scan_image(rng, n + 1)
+                image.save(data, 'JPEG2000', quality_mode='rates', quality_layers=[18], irreversible=True)
+                body, stream = b'/Filter/JPXDecode/ColorSpace/DeviceRGB/BitsPerComponent 8', data.getvalue()
+            else:
+                image = scan_image(rng, n + 1, gray=True).point(lambda v: 255 if v > 150 else 0).convert('1')
+                image.save(data, 'TIFF', compression='group4', strip_size=1 << 30)
+                tiff = Image.open(data)
+                offsets, counts = tiff.tag_v2[273], tiff.tag_v2[279]
+                assert len(offsets) == 1, 'expected a single strip'
+                raw = data.getvalue()
+                body = (b'/Filter/CCITTFaxDecode/ColorSpace/DeviceGray/BitsPerComponent 1'
+                        b'/DecodeParms<</K -1/Columns %d/Rows %d/BlackIs1 %s>>'
+                        % (image.width, image.height, b'true' if tiff.tag_v2[262] == 1 else b'false'))
+                stream = raw[offsets[0]:offsets[0] + counts[0]]
+            page = 3 + n * 3
+            kids.append(b'%d 0 R' % page)
+            writer.obj(page + 2, b'/Type/XObject/Subtype/Image/Width %d/Height %d%s' % (*image.size, body), stream)
+            writer.obj(page + 1, b'', b'q 595 0 0 842 0 0 cm /Im0 Do Q')
+            writer.obj(page, b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents %d 0 R'
+                             b'/Resources<</XObject<</Im0 %d 0 R>>>>>>' % (page + 1, page + 2))
+        writer.obj(2, b'<</Type/Pages/Count %d/Kids[%s]>>' % (pages, b' '.join(kids)))
+        writer.finish(1)
+
+
+def make_drawing(lines=350_000):
+    """An A0 plan with walls, hatching, contour lines and tens of thousands of labels."""
+    rng = random.Random(4)
+    width, height = 3370, 2384
+    out = ['1 J 1 j 0.25 w\n']
+    for _ in range(lines // 10):
+        x, y = rng.uniform(40, width - 80), rng.uniform(40, height - 80)
+        kind = rng.random()
+        if kind < 0.5:  # room with hatching
+            w, h = rng.uniform(4, 40), rng.uniform(4, 40)
+            out.append(f'{rng.choice([0.1, 0.25, 0.5])} w {x:.2f} {y:.2f} {w:.2f} {h:.2f} re S\n')
+            for i in range(8):
+                out.append(f'{x + w * i / 8:.2f} {y:.2f} m {x + w:.2f} {y + h * (1 - i / 8):.2f} l S\n')
+        elif kind < 0.8:  # contour line
+            out.append(f'0.1 w {rng.random():.2f} {rng.random() * .5:.2f} 0.2 RG {x:.2f} {y:.2f} m ')
+            for _ in range(6):
+                points = []
+                for _ in range(3):
+                    x += rng.uniform(-9, 12)
+                    y += rng.uniform(-9, 12)
+                    points.append(f'{x:.2f} {y:.2f}')
+                out.append(' '.join(points) + ' c ')
+            out.append('S 0 G\n')
+        elif kind < 0.9:
+            out.append(f'q [2 1] 0 d {x:.2f} {y:.2f} m {x + rng.uniform(20, 200):.2f} {y:.2f} l S Q\n')
+        else:
+            out.append(f'BT /F1 {rng.choice([2, 3, 4])} Tf {x:.2f} {y:.2f} Td (R{rng.randint(100, 9999)} / {rng.randint(1, 99)} mm) Tj ET\n')
+    writer = Writer(OUT / 'drawing-a0.pdf')
+    writer.obj(1, b'<</Type/Catalog/Pages 2 0 R>>')
+    writer.obj(2, b'<</Type/Pages/Count 1/Kids[3 0 R]>>')
+    writer.obj(3, b'<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>' % (width, height))
+    writer.obj(4, b'/Filter/FlateDecode', zlib.compress(''.join(out).encode(), 6))
+    writer.obj(5, b'<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>')
+    writer.finish(1)
+
+
+MAKERS = {'book': make_book, 'scans': make_scans, 'formats': make_formats, 'drawing': make_drawing, 'huge': make_huge}
+
+if __name__ == '__main__':
+    OUT.mkdir(parents=True, exist_ok=True)
+    for name in sys.argv[1:] or [n for n in MAKERS if n != 'huge']:
+        started = time.time()
+        MAKERS[name]()
+        print(f'{name}: {time.time() - started:.0f} s')
+    for file in sorted(OUT.glob('*.pdf')):
+        print(f'{file.name:22} {file.stat().st_size / 1024 ** 2:9.1f} MB')

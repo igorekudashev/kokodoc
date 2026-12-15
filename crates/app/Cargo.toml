@@ -1,0 +1,19 @@
+[package]
+name = "koko-pdf"
+description = "Portable PDF editor for Windows"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "koko-pdf"
+path = "src/main.rs"
+
+[dependencies]
+koko-engine = { path = "../engine" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+rfd = "0.18"
+
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["wgpu", "eframe", "snapshot"] }

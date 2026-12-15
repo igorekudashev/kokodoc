@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Проверочный документ</title>
+<style>
+  @page { size: A4; margin: 20mm 18mm; }
+  body { font: 11pt/1.45 "Times New Roman", serif; color: #111; }
+  h1 { font: bold 22pt/1.2 Arial, sans-serif; color: #1a4b8c; margin: 0 0 8pt; }
+  h2 { font: bold 14pt/1.3 Arial, sans-serif; margin: 16pt 0 6pt; }
+  p { margin: 0 0 8pt; }
+  .justify { text-align: justify; hyphens: auto; text-indent: 1.2em; }
+  .center { text-align: center; }
+  .right { text-align: right; }
+  .calibri { font-family: Calibri, sans-serif; }
+  .mono { font: 10pt/1.4 "Courier New", monospace; }
+  .red { color: #c01818; }
+  .columns { columns: 2; column-gap: 10mm; text-align: justify; }
+  table { border-collapse: collapse; width: 100%; font: 10pt/1.3 Arial, sans-serif; margin: 8pt 0; }
+  td, th { border: 0.75pt solid #777; padding: 3pt 6pt; }
+  th { background: #e8eef7; text-align: left; }
+  td.n { text-align: right; }
+  .turn { display: inline-block; transform: rotate(-12deg); font: bold 16pt Arial; color: #2a7a3b; margin: 14pt 30pt; }
+  .light { font-weight: 300; letter-spacing: 1.5pt; text-transform: uppercase; font-family: "Segoe UI", sans-serif; }
+</style>
+</head>
+<body>
+<h1>Проверочный документ № 17</h1>
+<p class="light">Отчёт о состоянии складских запасов</p>
+<p class="justify">Этот абзац выровнен по ширине, поэтому промежутки между словами в разных строках отличаются.
+Редактор должен понимать, что перед ним одна строка, даже если в файле нет ни одного пробела, а каждое слово
+поставлено на своё место отдельной командой. Если заменить слово на более длинное, хвост строки сдвинется, а
+соседние строки останутся на месте.</p>
+<p class="justify">Second paragraph mixes languages: <b>жирный текст</b>, <i>italic words</i>,
+<b><i>bold italic</i></b>, <span class="red">красное предупреждение</span> и формулы вроде
+E&nbsp;=&nbsp;mc<sup>2</sup> или H<sub>2</sub>O. Office, affluent and fjord test ligatures.</p>
+<h2>Таблица остатков</h2>
+<table>
+<tr><th>Артикул</th><th>Наименование</th><th>Количество</th><th>Цена, ₽</th></tr>
+<tr><td>А-1001</td><td>Болт М8×40 оцинкованный</td><td class="n">1 250</td><td class="n">12,50</td></tr>
+<tr><td>А-1002</td><td>Гайка М8</td><td class="n">3 400</td><td class="n">3,20</td></tr>
+<tr><td>Б-2040</td><td>Шайба пружинная</td><td class="n">980</td><td class="n">1,75</td></tr>
+<tr><td>В-3300</td><td>Анкер распорный 10×100</td><td class="n">415</td><td class="n">28,90</td></tr>
+</table>
+<p class="center calibri">По центру шрифтом Calibri: согласовано 15.12.2026</p>
+<p class="right">Директор ____________ И. И. Иванов</p>
+<p class="mono">for (i = 0; i &lt; 10; i++) print("строка кода");</p>
+<div><span class="turn">НЕ ДЛЯ ПРОДАЖИ</span></div>
+<h2>Две колонки</h2>
+<div class="columns">
+<p>Первая колонка содержит обычный текст, который не должен смешиваться со второй. Строки обеих колонок
+находятся на одной высоте, и программа обязана различать их по расстоянию между словами.</p>
+<p>Вторая колонка начинается там, где кончается первая. Её текст тоже выровнен по ширине, а промежуток
+между колонками заметно больше любого пробела. Поиск должен находить слова и здесь.</p>
+</div>
+</body>
+</html>

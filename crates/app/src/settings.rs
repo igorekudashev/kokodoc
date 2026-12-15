@@ -1,0 +1,106 @@
+//! Preferences in a small text file next to the program, so that the exe stays portable.
+//!
+//! The file is created when there is something to remember. If the folder is read-only, the program simply
+//! works without it.
+
+use std::path::{Path, PathBuf};
+
+use crate::sidebar::Panel;
+
+const MAX_RECENT: usize = 12;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    /// `None`: nothing is stored (tests).
+    file: Option<PathBuf>,
+    pub recent: Vec<PathBuf>,
+    pub panel: Option<Panel>,
+    /// Window size and whether it was maximised.
+    pub window: Option<(f32, f32)>,
+    pub maximized: bool,
+}
+
+impl Settings {
+    pub fn in_memory() -> Self {
+        Self { file: None, recent: Vec::new(), panel: Some(Panel::Pages), window: None, maximized: false }
+    }
+
+    /// Reads `koko-pdf.ini` next to the program.
+    pub fn load() -> Self {
+        let file = std::env::current_exe().ok().map(|exe| exe.with_extension("ini"));
+        let mut settings = Self { file, ..Self::in_memory() };
+        let text = settings.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        settings.parse(&text);
+        settings
+    }
+
+    fn parse(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match (key.trim(), value.trim()) {
+                ("recent", path) => self.recent.push(PathBuf::from(path)),
+                ("panel", "pages") => self.panel = Some(Panel::Pages),
+                ("panel", "contents") => self.panel = Some(Panel::Contents),
+                ("panel", "none") => self.panel = None,
+                ("maximized", value) => self.maximized = value == "true",
+                ("window", size) => {
+                    let parts: Vec<f32> = size.split('x').filter_map(|v| v.parse().ok()).collect();
+                    if let [w, h] = parts[..] {
+                        self.window = Some((w.clamp(400.0, 10_000.0), h.clamp(300.0, 10_000.0)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    fn print(&self) -> String {
+        let panel = match self.panel {
+            Some(Panel::Contents) => "contents",
+            Some(_) => "pages",
+            None => "none",
+        };
+        let mut out = format!("panel={panel}\r\nmaximized={}\r\n", self.maximized);
+        if let Some((w, h)) = self.window {
+            out += &format!("window={w:.0}x{h:.0}\r\n");
+        }
+        for path in &self.recent {
+            out += &format!("recent={}\r\n", path.display());
+        }
+        out
+    }
+
+    pub fn save(&self) {
+        if let Some(file) = &self.file {
+            let _ = std::fs::write(file, self.print());
+        }
+    }
+
+    /// Puts a file at the top of the list of recent files.
+    pub fn remember(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_owned());
+        self.recent.truncate(MAX_RECENT);
+        self.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_survive_a_round_trip() {
+        let mut settings = Settings::in_memory();
+        settings.remember(Path::new(r"C:\Документы\отчёт = итог.pdf"));
+        settings.remember(Path::new(r"D:\b.pdf"));
+        settings.remember(Path::new(r"C:\Документы\отчёт = итог.pdf"));
+        settings.panel = None;
+        settings.window = Some((1200.0, 800.0));
+        let mut read = Settings::in_memory();
+        read.parse(&settings.print());
+        assert_eq!(read, settings);
+        assert_eq!(read.recent.len(), 2);
+    }
+}

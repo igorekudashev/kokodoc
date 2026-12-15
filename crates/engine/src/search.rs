@@ -1,0 +1,386 @@
+//! Text search in the whole document.
+//!
+//! Pages are read by several workers at once, starting with the page on screen. The text of visited pages
+//! stays in memory in compact form, so the next query needs no reading at all.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use koko_mupdf::{Document, PageText, Quad};
+
+use crate::pages::{PageKey, PageTable};
+use crate::session::{Session, Shared};
+
+/// Searching stops after this many results.
+pub const MAX_HITS: usize = 20_000;
+/// Memory for the text of visited pages.
+const TEXT_BUDGET: usize = 256 << 20;
+/// Characters shown around a result.
+const CONTEXT: usize = 40;
+
+/// Makes characters comparable: case, ё/е and typographic variants do not matter.
+fn fold(c: char) -> char {
+    match c {
+        'Ё' | 'ё' => 'е',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '«' | '»' | '“' | '”' | '„' => '"',
+        '’' | '‘' => '\'',
+        c if c.is_whitespace() => ' ',
+        c if c.is_ascii() => c.to_ascii_lowercase(),
+        c => c.to_lowercase().next().unwrap_or(c),
+    }
+}
+
+fn is_ignored(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{feff}')
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    chars: Vec<char>,
+}
+
+impl Query {
+    /// `None` when there is nothing to look for.
+    pub fn new(text: &str) -> Option<Self> {
+        let mut chars: Vec<char> = Vec::new();
+        for c in text.trim().chars().filter(|c| !is_ignored(*c)).map(fold) {
+            if c != ' ' || chars.last() != Some(&' ') {
+                chars.push(c);
+            }
+        }
+        (!chars.is_empty()).then_some(Self { chars })
+    }
+
+    /// End of a match that starts at `from`.
+    fn match_at(&self, text: &[char], from: usize) -> Option<usize> {
+        let mut at = from;
+        for (n, &wanted) in self.chars.iter().enumerate() {
+            loop {
+                let c = *text.get(at)?;
+                // A word split between two lines still is one word.
+                let split = n > 0 && fold(c) == '-' && wanted != '-' && text.get(at + 1) == Some(&'\n');
+                if split {
+                    at += 2;
+                } else if n > 0 && is_ignored(c) {
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            if fold(text[at]) != wanted {
+                return None;
+            }
+            at += 1;
+            if wanted == ' ' {
+                while text.get(at).is_some_and(|c| c.is_whitespace()) {
+                    at += 1;
+                }
+            }
+        }
+        Some(at)
+    }
+
+    /// All matches as ranges of character positions.
+    pub fn find(&self, text: &[char]) -> Vec<Range<usize>> {
+        let mut found = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            match self.match_at(text, at) {
+                Some(end) => {
+                    found.push(at..end);
+                    at = end.max(at + 1);
+                }
+                None => at += 1,
+            }
+        }
+        found
+    }
+
+    /// Shapes of all matches on a page, in the same order as [`Hit::number`].
+    pub fn locate(&self, page: &PageText) -> Vec<Vec<Quad>> {
+        let (text, origin) = flatten(page);
+        self.find(&text)
+            .into_iter()
+            .map(|range| {
+                let mut quads: Vec<Quad> = Vec::new();
+                let mut last_line = usize::MAX;
+                for &(line, char) in origin[range].iter().flatten() {
+                    let quad = page.chars[char].quad;
+                    match quads.last_mut() {
+                        Some(q) if line == last_line => {
+                            q.ur = quad.ur;
+                            q.lr = quad.lr;
+                        }
+                        _ => quads.push(quad),
+                    }
+                    last_line = line;
+                }
+                quads
+            })
+            .collect()
+    }
+}
+
+/// Page text with line breaks; every character knows its line and index, line breaks have none.
+fn flatten(page: &PageText) -> (Vec<char>, Vec<Option<(usize, usize)>>) {
+    let mut text = Vec::with_capacity(page.chars.len() + page.lines.len());
+    let mut origin = Vec::with_capacity(text.capacity());
+    for (number, line) in page.lines.iter().enumerate() {
+        for index in line.first..line.first + line.count {
+            text.push(page.chars[index].c);
+            origin.push(Some((number, index)));
+        }
+        text.push('\n');
+        origin.push(None);
+    }
+    (text, origin)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub key: PageKey,
+    /// Number of the match on its page.
+    pub number: usize,
+    /// The line of text around the match, split into three parts.
+    pub before: String,
+    pub found: String,
+    pub after: String,
+}
+
+/// Text of visited pages.
+#[derive(Default)]
+pub struct TextIndex {
+    pages: HashMap<PageKey, Arc<str>>,
+    bytes: usize,
+}
+
+impl TextIndex {
+    fn get(&self, key: PageKey) -> Option<Arc<str>> {
+        self.pages.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: PageKey, text: Arc<str>) {
+        if self.bytes + text.len() <= TEXT_BUDGET {
+            self.bytes += text.len();
+            if let Some(old) = self.pages.insert(key, text) {
+                self.bytes -= old.len();
+            }
+        }
+    }
+}
+
+/// A running or finished search.
+pub struct Search {
+    pub query: Query,
+    pages: Arc<PageTable>,
+    /// Position in the search order of the next chunk of pages.
+    next: AtomicUsize,
+    start: usize,
+    done: AtomicUsize,
+    count: AtomicUsize,
+    stopped: AtomicBool,
+    /// Results by page index.
+    hits: Mutex<BTreeMap<usize, Vec<Hit>>>,
+    last_wake: Mutex<Instant>,
+}
+
+const CHUNK: usize = 8;
+
+impl Search {
+    pub fn hit_count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Searched and total number of pages.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done.load(Ordering::Relaxed).min(self.pages.len()), self.pages.len())
+    }
+
+    pub fn is_finished(&self) -> bool {
+        let (done, total) = self.progress();
+        done >= total || self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    /// Page index and hit for a position in the list of all results.
+    pub fn hit(&self, mut position: usize) -> Option<(usize, Hit)> {
+        for (page, hits) in self.hits.lock().unwrap().iter() {
+            if position < hits.len() {
+                return Some((*page, hits[position].clone()));
+            }
+            position -= hits.len();
+        }
+        None
+    }
+
+    /// Position of the first result on a page or after it.
+    pub fn first_from(&self, page: usize) -> Option<usize> {
+        let hits = self.hits.lock().unwrap();
+        let position = hits.range(..page).map(|(_, h)| h.len()).sum();
+        hits.range(page..).next().map(|_| position)
+    }
+
+    /// Results for a part of the list, for showing them on screen.
+    pub fn slice(&self, range: Range<usize>) -> Vec<(usize, Hit)> {
+        let hits = self.hits.lock().unwrap();
+        let all = hits.iter().flat_map(|(page, list)| list.iter().map(move |h| (*page, h)));
+        all.skip(range.start).take(range.len()).map(|(page, h)| (page, h.clone())).collect()
+    }
+
+    fn examine(&self, page: usize, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        let found = self.query.find(&chars);
+        if found.is_empty() {
+            return;
+        }
+        let key = self.pages.entries[page].key;
+        let hits: Vec<Hit> = found
+            .into_iter()
+            .enumerate()
+            .map(|(number, range)| {
+                let clean = |part: &[char]| part.iter().map(|c| if c.is_whitespace() { ' ' } else { *c }).collect();
+                let start = range.start.saturating_sub(CONTEXT);
+                let end = (range.end + CONTEXT).min(chars.len());
+                Hit {
+                    key,
+                    number,
+                    before: clean(&chars[start..range.start]),
+                    found: clean(&chars[range.clone()]),
+                    after: clean(&chars[range.end..end]),
+                }
+            })
+            .collect();
+        let count = self.count.fetch_add(hits.len(), Ordering::Relaxed) + hits.len();
+        self.hits.lock().unwrap().insert(page, hits);
+        if count >= MAX_HITS {
+            self.stop();
+        }
+    }
+
+    fn read(&self, shared: &Shared, page: usize, doc: &Document, index: usize) {
+        let key = self.pages.entries[page].key;
+        let text: String = flatten(&doc.page_text(index, None).unwrap_or_default()).0.into_iter().collect();
+        self.examine(page, &text);
+        shared.text_index.lock().unwrap().insert(key, text.into());
+    }
+
+    fn finish_pages(&self, shared: &Shared, count: usize) {
+        self.done.fetch_add(count, Ordering::Relaxed);
+        let mut last = self.last_wake.lock().unwrap();
+        if last.elapsed() > Duration::from_millis(60) || self.is_finished() {
+            *last = Instant::now();
+            drop(last);
+            shared.wake();
+        }
+    }
+
+    /// Body of one worker: takes chunks of pages until none are left.
+    fn work(&self, shared: &Shared) {
+        while !self.stopped.load(Ordering::Relaxed) {
+            let from = self.next.fetch_add(CHUNK, Ordering::Relaxed);
+            let total = self.pages.len();
+            if from >= total {
+                break;
+            }
+            let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
+            let mut unread = Vec::new();
+            for &page in &chunk {
+                let entry = &self.pages.entries[page];
+                let known = shared.text_index.lock().unwrap().get(entry.key);
+                match (known, entry.source) {
+                    (Some(text), _) => self.examine(page, &text),
+                    (None, Some(source)) => unread.push((page, source)),
+                    // Pages with unsaved changes are searched on the document thread.
+                    (None, None) => {}
+                }
+            }
+            if !unread.is_empty() {
+                let _ = shared.readers.with(|doc| {
+                    for &(page, source) in &unread {
+                        if self.stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        self.read(shared, page, doc, source as usize);
+                    }
+                    Ok(())
+                });
+            }
+            self.finish_pages(shared, chunk.len());
+        }
+    }
+}
+
+impl Session {
+    /// Starts searching; `from` is the page whose results should appear first.
+    pub fn search(&self, query: Query, from: usize) -> Arc<Search> {
+        let shared = self.shared();
+        let pages = shared.status().pages;
+        let search = Arc::new(Search {
+            query,
+            start: from.min(pages.len().saturating_sub(1)),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+            hits: Mutex::default(),
+            last_wake: Mutex::new(Instant::now()),
+            pages,
+        });
+        let changed: Vec<usize> = (0..search.pages.len())
+            .filter(|&i| {
+                let entry = &search.pages.entries[i];
+                entry.source.is_none() && shared.text_index.lock().unwrap().get(entry.key).is_none()
+            })
+            .collect();
+        if !changed.is_empty() {
+            let (search, shared) = (search.clone(), shared.clone());
+            self.shared().read_document(move |doc, table| {
+                for page in changed {
+                    if let Some(index) = table.index_of(search.pages.entries[page].key) {
+                        search.read(&shared, page, doc, index);
+                    }
+                }
+                shared.wake();
+            });
+        }
+        for _ in 0..shared.renderer().background_threads().min(shared.readers.limit()) {
+            let (search, shared) = (search.clone(), shared.clone());
+            self.shared().renderer().spawn_background(move || search.work(&shared));
+        }
+        search
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find(text: &str, query: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        Query::new(query).unwrap().find(&chars).into_iter().map(|r| chars[r].iter().collect()).collect()
+    }
+
+    #[test]
+    fn case_and_variants_do_not_matter() {
+        assert_eq!(find("Ещё ЕЩЕ ежик", "еще"), ["Ещё", "ЕЩЕ"]);
+        assert_eq!(find("цена — 5 «штук»", "- 5 \"шт"), ["— 5 «шт"]);
+        assert_eq!(find("aaaa", "aa"), ["aa", "aa"]);
+        assert!(Query::new("  \u{ad} ").is_none());
+    }
+
+    #[test]
+    fn line_breaks_are_bridged() {
+        assert_eq!(find("новая про-\nграмма работает", "программа"), ["про-\nграмма"]);
+        assert_eq!(find("две\nстроки  текста", "две строки текста"), ["две\nстроки  текста"]);
+        assert_eq!(find("слово-\nдефис", "слово-дефис").len(), 0);
+        assert_eq!(find("кое-как", "кое-как"), ["кое-как"]);
+        assert_eq!(find("пере\u{ad}нос", "перенос"), ["пере\u{ad}нос"]);
+    }
+}
