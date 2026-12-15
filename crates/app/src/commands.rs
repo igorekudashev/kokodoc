@@ -2,6 +2,8 @@
 
 use koko_engine::attachments::FileChoice;
 use koko_engine::pages::PageId;
+use koko_engine::pdf::Point;
+use koko_engine::session::PageLink;
 
 /// Page commands concern the pages chosen in the side panel, or the page on screen if none are chosen.
 #[derive(Clone, Debug, PartialEq)]
@@ -36,4 +38,21 @@ pub enum UiCommand {
     SaveFile(FileChoice, String),
     /// Remove an attached file, named by its key.
     DetachFile(Vec<u8>),
+
+    // The menu on a page.
+    /// The marked text, or the marked part of the text that is being typed.
+    Copy,
+    Cut,
+    SelectAll,
+    /// Takes the contents of the clipboard, for a place on a page if it is given.
+    Paste(Option<(PageId, Point)>),
+    CopyText(String),
+    Follow(PageLink),
+    /// Places are in points from the upper left corner of the page.
+    EditTextAt(PageId, Point),
+    AddTextAt(PageId, Point),
+    AddPictureAt(PageId, Point),
+    DeletePicture,
+    /// A page command for this page, whatever is chosen in the side panel.
+    OnPage(PageId, Box<UiCommand>),
 }

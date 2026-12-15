@@ -9,6 +9,7 @@ mod fields;
 pub mod files;
 pub mod layout;
 pub mod messages;
+pub mod pagemenu;
 mod printing;
 pub mod questions;
 pub mod scroll;

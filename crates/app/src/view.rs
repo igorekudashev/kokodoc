@@ -9,11 +9,13 @@ use eframe::egui::{
 use koko_engine::pages::{PageId, PageKey, PageTable};
 use koko_engine::pdf::{Point, Quad};
 use koko_engine::render::{Renderer, TileId};
-use koko_engine::session::{Session, Status};
+use koko_engine::session::{PageLink, Session, Status};
 
+use crate::commands::UiCommand;
 use crate::edit::EditMode;
 use crate::fields::{Fields, ShownPage};
 use crate::layout::{Column, GAP};
+use crate::pagemenu::{self, Editing, Under};
 use crate::scroll::{Axis, BAR};
 use crate::selection::{self, Caret, Selection};
 use crate::theme;
@@ -43,6 +45,8 @@ pub enum ViewAction {
     SaveFile(PageId, usize, String),
     /// The user pressed the mouse button in the view: keys belong to it from now on.
     Pressed,
+    /// Something was chosen in the menu of the right button.
+    Command(UiCommand),
 }
 
 pub struct PageView {
@@ -62,6 +66,8 @@ pub struct PageView {
     selection: Option<Selection>,
     /// Form fields on the pages.
     pub fields: Fields,
+    /// What the menu is about.
+    under: Under,
     /// Last scrolling direction: pages ahead are prepared first.
     forward: bool,
 }
@@ -82,6 +88,7 @@ impl Default for PageView {
             zoom_since: 0.0,
             selection: None,
             fields: Fields::default(),
+            under: Under::default(),
             forward: true,
         }
     }
@@ -412,8 +419,12 @@ impl PageView {
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
         self.decorate(&painter, session, visible.clone(), highlights);
+        let mut editing = Editing::No;
         match edit {
-            Some(edit) => edit.show(ui, &painter, &response, self, session, status),
+            Some(edit) => {
+                edit.show(ui, &painter, &response, self, session, status);
+                editing = edit.under();
+            }
             None => {
                 let page = |page: usize| {
                     let entry = &self.pages.entries[page];
@@ -430,6 +441,10 @@ impl PageView {
                     self.pointer(ui, &response, session, actions);
                 }
             }
+        }
+
+        if status.busy.is_none() {
+            self.menu(&response, session, editing, actions);
         }
 
         let label = self.y.is_dragged().then(|| format!("{} / {}", self.current_page() + 1, self.column.len()));
@@ -452,6 +467,43 @@ impl PageView {
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
         wanted
+    }
+
+    /// The menu of the right button.
+    fn menu(&mut self, response: &Response, session: &Session, editing: Editing, actions: &mut Vec<ViewAction>) {
+        if response.secondary_clicked() {
+            self.under = Under { editing, ..Under::default() };
+            let at = response.interact_pointer_pos().or(response.hover_pos());
+            let on_page = at.and_then(|at| Some((at, self.locate(at)?)));
+            if let Some((_, (page, p))) = on_page.filter(|(at, (page, _))| self.page_rect(*page).contains(*at)) {
+                let entry = &self.pages.entries[page];
+                self.under.place = Some((entry.id, p));
+                if let Some(details) = session.page_details(entry.key) {
+                    self.under.text = selection::char_under(&details.text, p).is_some();
+                    self.under.link = details.links.iter().find(|l| l.rect.contains(p)).cloned();
+                    let file = details.files.iter().find(|f| f.rect.contains(p));
+                    self.under.file = file.map(|f| (f.index, f.name.clone()));
+                }
+            }
+        }
+        let marked = self.selection.is_some_and(|s| !s.is_empty());
+        let number = self.under.place.and_then(|(id, _)| self.pages.index_of_id(id)).map(|i| i + 1);
+        let under = &self.under;
+        response.context_menu(|ui| {
+            if let Some(command) = pagemenu::show(ui, under, marked, number) {
+                actions.push(ViewAction::Command(command));
+                ui.close();
+            }
+        });
+    }
+
+    /// Goes where a link inside the document leads. `None`: it leads out of the document.
+    pub fn follow(&mut self, link: &PageLink) -> Option<()> {
+        let (target, y) = link.target?;
+        if let Some(page) = self.pages.index_of_id(target) {
+            self.go_to(page, if y.is_finite() { y } else { 0.0 });
+        }
+        Some(())
     }
 
     /// Fills what the pages leave free.
@@ -652,16 +704,10 @@ impl PageView {
                 Some(Selection { anchor: Caret { page, index: range.start }, head: Caret { page, index: range.end } });
         } else if response.clicked()
             && let Some(link) = link
+            && self.follow(link).is_none()
+            && !link.uri.is_empty()
         {
-            match link.target {
-                Some((target, y)) => {
-                    if let Some(page) = self.pages.index_of_id(target) {
-                        self.go_to(page, if y.is_finite() { y } else { 0.0 });
-                    }
-                }
-                None if !link.uri.is_empty() => actions.push(ViewAction::OpenUrl(link.uri.clone())),
-                None => {}
-            }
+            actions.push(ViewAction::OpenUrl(link.uri.clone()));
         }
     }
 }

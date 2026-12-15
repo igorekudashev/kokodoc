@@ -80,6 +80,8 @@ pub struct App {
     /// Since when a document has been busy, for showing the progress only if it takes longer.
     busy_since: Option<f64>,
     window_title: String,
+    /// The place for what comes from the clipboard, and when it was asked for.
+    paste_at: Option<(u64, PageId, Point, f64)>,
     /// How many times in a row something went wrong in the interface.
     failed_frames: u32,
 }
@@ -114,6 +116,7 @@ impl App {
             pages_area: Rect::NOTHING,
             busy_since: None,
             window_title: String::new(),
+            paste_at: None,
             failed_frames: 0,
         };
         for file in files {
@@ -459,7 +462,7 @@ impl App {
                 tab.edit.travel(command == UiCommand::Redo);
                 return;
             }
-            UiCommand::Find => {}
+            UiCommand::Find | UiCommand::SelectAll | UiCommand::Copy | UiCommand::Cut | UiCommand::Paste(None) => {}
             _ => tab.finish_typing(),
         }
         let pages = &status.pages;
@@ -472,6 +475,25 @@ impl App {
         match command {
             UiCommand::Open | UiCommand::Join | UiCommand::CloseTab => {}
             UiCommand::Find => self.focus_search = true,
+            UiCommand::Copy | UiCommand::Cut if tab.edit.is_typing() => {
+                if let Some(text) = tab.edit.take_marked(command == UiCommand::Cut, now(ctx)) {
+                    ctx.copy_text(text);
+                }
+            }
+            UiCommand::Copy => self.copy_selection(ctx),
+            UiCommand::Cut => {}
+            UiCommand::CopyText(text) => ctx.copy_text(text),
+            UiCommand::SelectAll if tab.edit.is_typing() => tab.edit.select_all(),
+            UiCommand::SelectAll => tab.view.select_all(),
+            UiCommand::Paste(place) => {
+                self.paste_at = place.map(|(page, at)| (id, page, at, now(ctx)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            UiCommand::Follow(link) => {
+                if tab.view.follow(&link).is_none() && !link.uri.is_empty() {
+                    self.question = Some(Question::OpenUrl(link.uri));
+                }
+            }
             UiCommand::SelectAllPages => tab.thumbnails.select(pages.entries.iter().map(|e| e.id)),
             _ if status.busy.is_some() => {}
             UiCommand::Save => self.save(id, false),
@@ -484,6 +506,22 @@ impl App {
                 self.printing.open(id, Pages { all, current: tab.view.current_page(), chosen });
             }
             UiCommand::Edit => tab.edit.set_active(!tab.edit.active, &tab.session),
+            UiCommand::EditTextAt(page, at) => {
+                tab.edit.set_active(true, &tab.session);
+                tab.edit.edit_text_at(page, at);
+            }
+            UiCommand::AddTextAt(page, at) => {
+                tab.edit.set_active(true, &tab.session);
+                tab.edit.add_text_at(page, at);
+            }
+            UiCommand::AddPictureAt(page, at) => {
+                self.dialogs.ask(Purpose::Picture { tab: id, page, at: Some(at), replace: None }, None);
+            }
+            UiCommand::DeletePicture => tab.edit.delete_picture(&tab.session),
+            UiCommand::OnPage(page, command) => {
+                tab.thumbnails.select([page]);
+                self.perform(ctx, *command);
+            }
             UiCommand::AddPicture => {
                 let (page, at) = tab.middle(&status);
                 self.dialogs.ask(Purpose::Picture { tab: id, page, at, replace: None }, None);
@@ -584,25 +622,39 @@ impl App {
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.copy_selection(ctx);
         }
-        let pasted = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::PasteImage(image) => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = pasted {
-            self.paste_picture(&image);
+        // Taken away: a text that begins with it must not receive it a second time.
+        let is_paste = |e: &egui::Event| matches!(e, egui::Event::PasteImage(_) | egui::Event::Paste(_));
+        let pasted = ctx.input_mut(|i| Some(i.events.remove(i.events.iter().position(is_paste)?)));
+        if let Some(pasted) = pasted {
+            self.paste(ctx, &pasted);
         }
     }
 
-    /// Puts a picture from the clipboard onto the page on screen.
-    fn paste_picture(&mut self, image: &egui::ColorImage) {
+    /// Puts a picture or a text from the clipboard onto a page: where the menu was opened, or in the middle of the
+    /// screen.
+    fn paste(&mut self, ctx: &Context, pasted: &egui::Event) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let status = tab.session.status();
+        let asked = self.paste_at.take();
         if status.pages.is_empty() || status.busy.is_some() {
             return;
         }
-        let (page, at) = tab.middle(&status);
+        let asked = asked.filter(|(id, _, _, time)| *id == tab.session.id() && now(ctx) - time < 2.0);
+        let place = asked.map(|(_, page, at, _)| (page, Some(at)));
+        let (page, at) = place.unwrap_or_else(|| tab.middle(&status));
+        let image = match pasted {
+            egui::Event::PasteImage(image) => image,
+            // A text only goes to a page that is being edited, or where it was sent to.
+            egui::Event::Paste(text) if tab.edit.active || asked.is_some() => {
+                if !tab.edit.active {
+                    tab.edit.set_active(true, &tab.session);
+                }
+                let at = at.unwrap_or(Point::new(72.0, 72.0));
+                tab.edit.add_text_at(page, at);
+                return tab.edit.insert(text, now(ctx));
+            }
+            _ => return,
+        };
         let rgba: Vec<u8> = image.pixels().iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
         let [width, height] = image.resolution().map(|s| s as u32);
         tab.session.add_picture(page, PictureSource::Pixels { width, height, rgba: Arc::new(rgba) }, at);
@@ -926,6 +978,7 @@ impl App {
                     commands.push(UiCommand::SaveFile(FileChoice::OnPage(page, note), name));
                 }
                 ViewAction::Pressed => tab.pages_active = false,
+                ViewAction::Command(command) => commands.push(command),
             }
         }
         for command in commands {

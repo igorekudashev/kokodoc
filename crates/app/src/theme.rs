@@ -43,6 +43,10 @@ pub mod icon {
     pub const TEXT: &str = "\u{E97E}";
     pub const CLIP: &str = "\u{E723}";
     pub const PICTURE: &str = "\u{EB9F}";
+    pub const CUT: &str = "\u{E8C6}";
+    pub const COPY: &str = "\u{E8C8}";
+    pub const PASTE: &str = "\u{E77F}";
+    pub const LINK: &str = "\u{E71B}";
     pub const BOLD: &str = "\u{E8DD}";
     pub const ITALIC: &str = "\u{E8DB}";
     pub const ALIGN_LEFT: &str = "\u{E8E4}";

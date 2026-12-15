@@ -19,6 +19,7 @@ use koko_engine::pdf::sysfont::{system_fonts, system_fonts_if_ready};
 use koko_engine::pdf::{Matrix, Point, Quad};
 use koko_engine::session::{Session, Status};
 
+use crate::pagemenu::Editing;
 use crate::theme::ACCENT;
 use crate::typing::{Attributes, Step, StyleChange, Typing};
 use crate::view::{PageView, quad_shape};
@@ -69,6 +70,10 @@ pub struct EditMode {
     typing: Option<Typing>,
     picture: Option<ChosenPicture>,
     awaited: Option<Awaited>,
+    /// Typing begins in the text at this place as soon as the texts of the page are known.
+    wanted: Option<(PageId, Point)>,
+    /// What was under the pointer when the right button was clicked.
+    under: Editing,
     gesture: Option<Gesture>,
     /// Look of new text: the one used last.
     style: Attributes,
@@ -133,6 +138,7 @@ impl EditMode {
         self.active = active;
         self.adding_text = false;
         self.picture = None;
+        self.wanted = None;
         if active && system_fonts_if_ready().is_none() {
             std::thread::spawn(system_fonts);
         }
@@ -169,6 +175,65 @@ impl EditMode {
     /// Whether [`EditMode::travel`] would change anything.
     pub fn can_travel(&self, forward: bool) -> bool {
         self.typing.as_ref().is_some_and(|t| t.can_travel(forward))
+    }
+
+    // ---- the menu ----
+
+    /// What the right button was clicked on.
+    pub fn under(&self) -> Editing {
+        self.under
+    }
+
+    /// Begins to edit the text at a place.
+    pub fn edit_text_at(&mut self, page: PageId, at: Point) {
+        self.wanted = Some((page, at));
+    }
+
+    /// Begins a new text whose upper edge is at a place.
+    pub fn add_text_at(&mut self, page: PageId, at: Point) {
+        self.adding_text = false;
+        self.picture = None;
+        let size = self.style.size;
+        let shape = Shape {
+            offset: Point::new(0.0, 0.0),
+            align: Align::Left,
+            left: 0.0,
+            right: 0.0,
+            wraps: false,
+            pitch: 1.2 * size,
+        };
+        let target = TextTarget::New { at: Point::new(at.x, at.y + 0.35 * size) };
+        self.typing = Some(Typing::new(page, target, self.style.clone(), shape, self.version));
+    }
+
+    /// Types a text at once, as if it came from the keyboard.
+    pub fn insert(&mut self, text: &str, now: f64) {
+        if let Some(typing) = &mut self.typing {
+            typing.insert(text, now);
+            self.caret_since = now;
+        }
+    }
+
+    /// The marked part of the text that is being typed; `cut` removes it.
+    pub fn take_marked(&mut self, cut: bool, now: f64) -> Option<String> {
+        let typing = self.typing.as_mut().filter(|t| t.has_selection())?;
+        let text = typing.selected_text();
+        if cut {
+            typing.delete(Step::Char, false, now);
+        }
+        Some(text)
+    }
+
+    pub fn select_all(&mut self) {
+        if let Some(typing) = &mut self.typing {
+            typing.select(0..usize::MAX);
+        }
+    }
+
+    pub fn delete_picture(&mut self, session: &Session) {
+        if let Some(chosen) = self.picture.take() {
+            session.remove_picture(chosen.page, chosen.key, chosen.index);
+        }
     }
 
     // ---- keys ----
@@ -263,16 +328,14 @@ impl EditMode {
 
     fn picture_keys(&mut self, ui: &Ui, session: &Session) {
         let Some(chosen) = &self.picture else { return };
-        let (page, key, index, matrix) = (chosen.page, chosen.key, chosen.index, chosen.matrix);
+        let matrix = chosen.matrix;
         let pressed = |key: Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if pressed(Key::Escape) {
             self.picture = None;
             return;
         }
         if pressed(Key::Delete) || pressed(Key::Backspace) {
-            session.remove_picture(page, key, index);
-            self.picture = None;
-            return;
+            return self.delete_picture(session);
         }
         let large = |key: Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, key));
         for (arrow, x, y) in [
@@ -353,11 +416,23 @@ impl EditMode {
             self.picture = None;
         }
 
+        if let Some((page, at)) = self.wanted
+            && let Some((number, ..)) = objects.iter().find(|(_, id, ..)| *id == page)
+        {
+            self.wanted = None;
+            if let Some((_, Hit::Text(index))) = hit(&objects, *number, at, view.zoom()) {
+                self.begin_text(&objects, *number, index, at);
+            }
+        }
+
         let place = Place { ui, view };
         let at = response.interact_pointer_pos().or(response.hover_pos());
         let hovered = at.filter(|_| response.contains_pointer()).and_then(|p| view.locate(p));
         let faint = Stroke::new(1.0, ACCENT.gamma_multiply(0.28));
         let strong = Stroke::new(1.5, ACCENT.gamma_multiply(0.8));
+        if response.secondary_clicked() {
+            self.look_under(session, &place, status, &objects, at);
+        }
         let free = self.gesture.is_none() && !self.adding_text;
         let target = hovered.filter(|_| free).and_then(|(page, p)| hit(&objects, page, p, view.zoom()));
         for (page, _, _, found) in &objects {
@@ -384,6 +459,51 @@ impl EditMode {
             self.send(&mut typing, session);
             self.typing = Some(typing);
         }
+    }
+
+    /// Remembers what the right button was clicked on, for the menu.
+    fn look_under(
+        &mut self,
+        session: &Session,
+        place: &Place,
+        status: &Status,
+        objects: &[(usize, PageId, PageKey, Arc<PageObjects>)],
+        at: Option<Pos2>,
+    ) {
+        self.under = Editing::Elsewhere;
+        let Some((at, (page, p))) = at.and_then(|at| Some((at, place.view.locate(at)?))) else { return };
+        if let Some(typing) = &self.typing {
+            if status.pages.index_of_id(typing.page) == Some(page) && self.text_gesture(place, status, at, p).is_some()
+            {
+                self.under = Editing::Typing { marked: typing.has_selection() };
+                return;
+            }
+            self.finish(session);
+        }
+        if let Some((_, Hit::Picture(index))) = hit(objects, page, p, place.view.zoom())
+            && let Some((_, id, key, found)) = objects.iter().find(|(number, ..)| *number == page)
+        {
+            let matrix = found.pictures[index].matrix;
+            self.picture = Some(ChosenPicture { page: *id, key: *key, index, matrix });
+            self.under = Editing::Picture;
+        }
+    }
+
+    /// Begins to edit a text with the caret at a place.
+    fn begin_text(
+        &mut self,
+        objects: &[(usize, PageId, PageKey, Arc<PageObjects>)],
+        page: usize,
+        index: usize,
+        at: Point,
+    ) {
+        let Some((_, id, key, found)) = objects.iter().find(|(number, ..)| *number == page) else { return };
+        let target = TextTarget::Existing { key: *key, grouping: self.grouping, index };
+        let text = Arc::new(found.texts[index].clone());
+        let mut typing = Typing::existing(*id, target, text, 0, self.version);
+        typing.place_caret(typing.index_at(at), false);
+        self.typing = Some(typing);
+        self.picture = None;
     }
 
     fn choose_awaited(&mut self, objects: &[(usize, PageId, PageKey, Arc<PageObjects>)]) {
@@ -638,29 +758,13 @@ impl EditMode {
 
         self.finish(session);
         self.picture = None;
-        if std::mem::take(&mut self.adding_text) {
-            let size = self.style.size;
-            let shape = Shape {
-                offset: Point::new(0.0, 0.0),
-                align: Align::Left,
-                left: 0.0,
-                right: 0.0,
-                wraps: false,
-                pitch: 1.2 * size,
-            };
-            // The text begins with its upper edge at the pointer.
-            let target = TextTarget::New { at: Point::new(p.x, p.y + 0.35 * size) };
-            self.typing = Some(Typing::new(id, target, self.style.clone(), shape, self.version));
-            return;
+        if self.adding_text {
+            return self.add_text_at(id, p);
         }
         let Some((_, _, key, found)) = objects.iter().find(|(number, ..)| *number == page) else { return };
         match hit(objects, page, p, place.view.zoom()) {
             Some((_, Hit::Text(index))) => {
-                let target = TextTarget::Existing { key: *key, grouping: self.grouping, index };
-                let text = Arc::new(found.texts[index].clone());
-                let mut typing = Typing::existing(id, target, text, 0, self.version);
-                typing.place_caret(typing.index_at(p), false);
-                self.typing = Some(typing);
+                self.begin_text(objects, page, index, p);
                 self.gesture = Some(Gesture::Select);
             }
             Some((_, Hit::Picture(index))) => {
