@@ -2,7 +2,9 @@
 //!
 //! * [`session`] - an open document as the interface sees it: commands and status;
 //! * `actor`, [`edits`], `save` - the document thread: history, page operations, writing files;
-//! * `images` - pictures as page contents;
+//! * `drafts` - changing what is on a page while the user watches;
+//! * [`objects`] - what can be edited on a page, for the interface;
+//! * [`images`] - picture files as contents of a document;
 //! * [`render`] - worker threads that draw pages;
 //! * [`readers`] - extra copies of the file for parallel reading;
 //! * [`limits`] - sizes of the caches;
@@ -14,9 +16,11 @@
 mod actor;
 pub mod batch;
 pub mod content;
+mod drafts;
 pub mod edits;
-mod images;
+pub mod images;
 pub mod limits;
+pub mod objects;
 pub mod pages;
 pub mod readers;
 pub mod render;

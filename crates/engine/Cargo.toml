@@ -11,6 +11,5 @@ name = "koko_engine"
 
 [dependencies]
 koko-mupdf = { path = "../mupdf" }
-
-[dev-dependencies]
 png = "0.18"
+image-webp = "0.2"

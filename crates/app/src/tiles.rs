@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 
 use eframe::egui::{self, Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
 use koko_engine::limits::limits;
-use koko_engine::pages::{PageEntry, PageKey};
+use koko_engine::pages::{PageEntry, PageId, PageKey};
 use koko_engine::render::{PageWeight, Renderer, Tile, TileId};
 
 /// Uploading more per frame would make scrolling stutter.
@@ -23,9 +23,19 @@ struct Cached {
     last_used: u64,
 }
 
+/// Where pages are shown: every place waits for its own pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Spot {
+    Main,
+    Panel,
+}
+
 #[derive(Default)]
 pub struct TileCache {
     tiles: HashMap<TileId, Cached>,
+    /// The last version of a page that was shown completely. While a page is being edited it stands in for
+    /// the next version until that is drawn; otherwise the page would flicker with every letter.
+    complete: HashMap<(PageId, Spot), (PageKey, f32, f32)>,
     by_page: HashMap<PageKey, Vec<TileId>>,
     weights: HashMap<PageKey, PageWeight>,
     arrived: VecDeque<Tile>,
@@ -95,9 +105,21 @@ impl TileCache {
         }
     }
 
-    /// Whether any picture of the page exists.
-    pub fn has_page(&self, page: PageKey) -> bool {
-        self.by_page.contains_key(&page)
+    /// Whether there is anything to show for the page.
+    pub fn has_page(&self, page: &PageEntry) -> bool {
+        self.by_page.contains_key(&page.key) || self.stand_in(page, Spot::Main).is_some()
+    }
+
+    /// All pictures that the page needs at a place are there.
+    pub fn is_complete(&mut self, page: &PageEntry, spot: Spot) {
+        self.complete.insert((page.id, spot), (page.key, page.width, page.height));
+    }
+
+    /// The version of a page that is shown while the present one is not ready.
+    fn stand_in(&self, page: &PageEntry, spot: Spot) -> Option<PageKey> {
+        let &(key, width, height) = self.complete.get(&(page.id, spot))?;
+        let same_size = width == page.width && height == page.height;
+        (key != page.key && same_size && self.by_page.contains_key(&key)).then_some(key)
     }
 
     /// Rectangles needed to show a page at `scale` pixels per point. `visible` limits them to a part of
@@ -159,11 +181,19 @@ impl TileCache {
     }
 
     /// Paints everything that is known about the page; pictures closest to the wanted scale end up on top.
-    pub fn paint(&mut self, painter: &Painter, page: &PageEntry, rect: Rect, scale: f32) {
-        let Some(ids) = self.by_page.get(&page.key) else { return };
-        let mut ids = ids.clone();
+    pub fn paint(&mut self, painter: &Painter, page: &PageEntry, rect: Rect, scale: f32, spot: Spot) {
+        let mut ids = self.by_page.get(&page.key).cloned().unwrap_or_default();
         let difference = |id: &TileId| (id.scale() / scale).ln().abs();
-        ids.sort_by(|a, b| difference(b).total_cmp(&difference(a)));
+        if let Some(old) = self.stand_in(page, spot) {
+            // Coarse pictures of the new version would hide sharp ones of the old.
+            ids.retain(|id| id.scale() > 0.9 * scale);
+            ids.extend(&self.by_page[&old]);
+            ids.sort_by(|a, b| {
+                (a.page == page.key).cmp(&(b.page == page.key)).then(difference(b).total_cmp(&difference(a)))
+            });
+        } else {
+            ids.sort_by(|a, b| difference(b).total_cmp(&difference(a)));
+        }
         for id in ids {
             // Map pixels of the tile's own scale to the page rectangle on screen.
             let unit = rect.width() / (page.width * id.scale());

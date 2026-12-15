@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 koko-engine = { path = "../engine" }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links"] }
 rfd = "0.18"
 
 [build-dependencies]

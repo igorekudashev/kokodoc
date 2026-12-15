@@ -15,6 +15,15 @@ pub struct Scope {
     pub kind: ScopeKind,
 }
 
+/// State after the last operation of a scope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScopeEnd {
+    pub ctm: Matrix,
+    pub clip: Rect,
+    /// Number of `q` without `Q`.
+    pub open: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum ScopeKind {
     /// The page's streams joined together; each part remembers its object.
@@ -163,8 +172,11 @@ pub struct PageModel {
     pub glyphs: Vec<PlacedGlyph>,
     pub images: Vec<PlacedImage>,
     pub blocks: Vec<Block>,
-    /// Transform and clipping at the start of every scope.
+    /// Transform and clipping at the start of every scope, and what its operations leave behind.
     pub scope_starts: Vec<(Matrix, Rect)>,
+    pub scope_ends: Vec<ScopeEnd>,
+    /// Horizontal and vertical edges of drawn lines and boxes: borders of tables, for example.
+    pub rules: Vec<Rect>,
     /// The page was too complex and the model covers only a part of it.
     pub truncated: bool,
 }
@@ -172,6 +184,14 @@ pub struct PageModel {
 impl PageModel {
     pub fn show_of(&self, glyph: usize) -> &Show {
         &self.shows[self.glyphs[glyph].show]
+    }
+
+    /// Position in the drawing order of the page: larger numbers are drawn later, above the others.
+    pub fn order(&self, mut scope: usize, mut offset: usize) -> usize {
+        while let ScopeKind::Form { parent, call, .. } = &self.scopes[scope].kind {
+            (scope, offset) = (*parent, call.start);
+        }
+        offset
     }
 
     pub fn font_of(&self, state: &TextState) -> Option<&FontEntry> {

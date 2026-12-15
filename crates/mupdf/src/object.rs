@@ -204,11 +204,10 @@ impl<'d> Obj<'d> {
         check(unsafe { ffi::kk_dict_del(ctx(), self.raw, key.as_ptr()) })
     }
 
-    /// Shallow copy of an array or dictionary.
+    /// Copy of an array or dictionary with everything inside it; only references lead to the same objects.
     pub fn copy(&self) -> Result<Obj<'d>> {
         match self.kind() {
-            Kind::Array => Self::fetch(|out| unsafe { ffi::kk_copy_array(ctx(), self.raw, out) }),
-            Kind::Dict => Self::fetch(|out| unsafe { ffi::kk_copy_dict(ctx(), self.raw, out) }),
+            Kind::Array | Kind::Dict => Self::fetch(|out| unsafe { ffi::kk_copy(ctx(), self.raw, out) }),
             _ => Err(Error::new("only arrays and dictionaries can be copied")),
         }
     }

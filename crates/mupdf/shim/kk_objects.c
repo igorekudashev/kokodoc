@@ -171,8 +171,22 @@ int kk_new_string(fz_context *ctx, const char *v, size_t len, pdf_obj **out) { K
 int kk_new_text_string(fz_context *ctx, const char *v, pdf_obj **out) { KK_RUN(ctx, *out = pdf_new_text_string(ctx, v)); }
 int kk_new_array(fz_context *ctx, pdf_document *doc, pdf_obj **out) { KK_RUN(ctx, *out = pdf_new_array(ctx, doc, 8)); }
 int kk_new_dict(fz_context *ctx, pdf_document *doc, pdf_obj **out) { KK_RUN(ctx, *out = pdf_new_dict(ctx, doc, 8)); }
-int kk_copy_dict(fz_context *ctx, pdf_obj *v, pdf_obj **out) { KK_RUN(ctx, *out = pdf_copy_dict(ctx, v)); }
-int kk_copy_array(fz_context *ctx, pdf_obj *v, pdf_obj **out) { KK_RUN(ctx, *out = pdf_copy_array(ctx, v)); }
+
+/*
+ * Copies an array or dictionary with everything inside it up to references. Nothing may be shared: MuPDF
+ * records every change under the number of the object that a part was put into last.
+ */
+int kk_copy(fz_context *ctx, pdf_obj *v, pdf_obj **out)
+{
+	fz_try(ctx)
+	{
+		*out = pdf_deep_copy_obj(ctx, pdf_resolve_indirect(ctx, v));
+		pdf_set_obj_parent(ctx, *out, 0);
+	}
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
 
 /* ---- changing ---- */
 

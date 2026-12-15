@@ -605,6 +605,14 @@ impl Document {
     }
 }
 
+/// Compresses RGB samples as JPEG.
+pub fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: i32) -> Result<Vec<u8>> {
+    assert!(rgb.len() >= width as usize * height as usize * 3, "not enough samples");
+    let mut out = ffi::kk_bytes::default();
+    check(unsafe { ffi::kk_encode_jpeg(ctx(), rgb.as_ptr(), width as i32, height as i32, quality, &mut out) })?;
+    Ok(take_bytes(out))
+}
+
 /// A page turned into drawing commands; independent of the document it came from.
 pub struct DisplayList {
     raw: NonNull<ffi::fz_display_list>,

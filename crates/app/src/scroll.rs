@@ -48,6 +48,12 @@ impl Axis {
         }
     }
 
+    /// Moves the offset and the end of a running animation when the view itself has moved.
+    pub fn shift(&mut self, delta: f64) {
+        self.offset += delta;
+        self.target = self.target.map(|t| t + delta);
+    }
+
     /// Moves an animation forward and keeps the offset inside the content.
     pub fn advance(&mut self, ui: &Ui, content: f64, view: f32) {
         let max = Self::max(content, view);

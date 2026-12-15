@@ -38,6 +38,15 @@ pub mod icon {
     pub const EXTRACT: &str = "\u{E8DE}";
     pub const PAGE: &str = "\u{E7C3}";
     pub const JOIN: &str = "\u{E89A}";
+    pub const EDIT: &str = "\u{E70F}";
+    pub const TEXT: &str = "\u{E97E}";
+    pub const PICTURE: &str = "\u{EB9F}";
+    pub const BOLD: &str = "\u{E8DD}";
+    pub const ITALIC: &str = "\u{E8DB}";
+    pub const ALIGN_LEFT: &str = "\u{E8E4}";
+    pub const ALIGN_CENTER: &str = "\u{E8E3}";
+    pub const ALIGN_RIGHT: &str = "\u{E8E2}";
+    pub const ALIGN_JUSTIFY: &str = "\u{E700}";
 }
 
 const ICONS: &str = "icons";
@@ -221,6 +230,11 @@ pub fn icon_text(ui: &Ui, icon: &str, text: &str) -> egui::text::LayoutJob {
     job.append(icon, 0.0, format(icon_font(body.size + 1.0)));
     job.append(text, 8.0, format(body));
     job
+}
+
+/// Field for one line of text.
+pub fn field<'t>(text: &'t mut String, hint: &str) -> egui::TextEdit<'t> {
+    egui::TextEdit::singleline(text).hint_text(hint).align(Align2::LEFT_CENTER)
 }
 
 pub fn heading(text: impl Into<String>) -> RichText {

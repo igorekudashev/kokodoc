@@ -1,6 +1,6 @@
 //! Prints glyph positions of the lines that contain a text: `dump_line FILE PAGE TEXT [OLD NEW]`.
 //! With OLD and NEW the first such line is edited before printing.
-use koko_engine::content::{Align, Editor, diff_line, find_lines, read_page, replace_line};
+use koko_engine::content::{Editor, TextBlock, find_lines, layout, read_page};
 use koko_mupdf::Document;
 
 fn main() {
@@ -12,9 +12,10 @@ fn main() {
         let mut editor = Editor::default();
         let lines = find_lines(&model);
         let line = lines.iter().find(|l| l.text().contains(&args[3])).unwrap();
-        let chars = diff_line(line, &line.text().replace(old, new));
-        let change = replace_line(&doc, &model, line, &chars, Align::Left, &mut editor.fonts).unwrap();
-        editor.apply(&doc, page, &model, &change.change).unwrap();
+        let block = TextBlock::from_line(line.clone());
+        let chars = block.diff(&block.text().replace(old, new));
+        let result = layout(&doc, &model, &block, &chars, &block.frame(), &mut editor.fonts).unwrap();
+        editor.apply(&doc, page, &model, &result.change).unwrap();
         model = read_page(&doc, page).unwrap();
     }
     for line in find_lines(&model).iter().filter(|l| l.text().contains(&args[3])) {

@@ -342,8 +342,7 @@ unsafe extern "C" {
     pub fn kk_new_text_string(ctx: Ctx, v: *const c_char, out: *mut Obj) -> c_int;
     pub fn kk_new_array(ctx: Ctx, doc: Doc, out: *mut Obj) -> c_int;
     pub fn kk_new_dict(ctx: Ctx, doc: Doc, out: *mut Obj) -> c_int;
-    pub fn kk_copy_dict(ctx: Ctx, v: Obj, out: *mut Obj) -> c_int;
-    pub fn kk_copy_array(ctx: Ctx, v: Obj, out: *mut Obj) -> c_int;
+    pub fn kk_copy(ctx: Ctx, v: Obj, out: *mut Obj) -> c_int;
     pub fn kk_array_push(ctx: Ctx, array: Obj, v: Obj) -> c_int;
     pub fn kk_array_put(ctx: Ctx, array: Obj, i: c_int, v: Obj) -> c_int;
     pub fn kk_array_insert(ctx: Ctx, array: Obj, i: c_int, v: Obj) -> c_int;
@@ -378,6 +377,14 @@ unsafe extern "C" {
         title: *const c_char,
     ) -> c_int;
     pub fn kk_forget_removed_pages(ctx: Ctx, doc: Doc) -> c_int;
+    pub fn kk_encode_jpeg(
+        ctx: Ctx,
+        rgb: *const u8,
+        width: c_int,
+        height: c_int,
+        quality: c_int,
+        out: *mut kk_bytes,
+    ) -> c_int;
     pub fn kk_add_image(
         ctx: Ctx,
         doc: Doc,

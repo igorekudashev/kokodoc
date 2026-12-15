@@ -2,14 +2,15 @@
 //!
 //! `cargo run --release -p koko-engine --example probe -- [--lines] [--out DIR] [--pages N] FILE...`
 //!
-//! For every page it compares glyph positions with MuPDF's own text extraction, then replaces a word in
-//! one line and verifies that nothing outside this line changed. With `--out` it writes pictures of the
-//! line before and after the edit, with `--lines` it prints the recognised lines.
+//! For every page it compares glyph positions with MuPDF's own text extraction, makes sure that laying out
+//! unchanged paragraphs changes nothing, then replaces a word in some lines and paragraphs and verifies that
+//! nothing outside of them changed. With `--out` it writes pictures of the text before and after the edit,
+//! with `--lines` it prints the recognised paragraphs.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use koko_engine::content::{Align, Editor, Line, PageModel, diff_line, find_lines, read_page, replace_line};
+use koko_engine::content::{Editor, Frame, PageModel, TextBlock, find_blocks, find_lines, layout, read_page};
 use koko_mupdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, PageInfo, Rect};
 
 const SCALE: f32 = 2.0;
@@ -80,7 +81,7 @@ fn compare_text(doc: &Document, index: usize, model: &PageModel, info: &PageInfo
 }
 
 struct EditReport {
-    line: String,
+    before: String,
     expected: String,
     outside: usize,
     outside_area: Rect,
@@ -89,28 +90,32 @@ struct EditReport {
     problem: Option<String>,
 }
 
-/// Replaces a word in the middle of the line and checks the result.
+/// Text without spaces and hyphens, which depend on where lines end.
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}' | '\u{ad}')).collect()
+}
+
+/// Replaces a word in the middle of a block and checks the result.
 fn try_edit(
     doc: &Document,
     index: usize,
     info: &PageInfo,
     model: &PageModel,
-    line: &Line,
+    block: &TextBlock,
     editor: &mut Editor,
     out: Option<(&Path, &str)>,
 ) -> EditReport {
-    let text = line.text();
+    let text = block.text();
     let words: Vec<&str> = text.split(' ').collect();
     let at = words.iter().enumerate().skip(words.len() / 2).find(|(_, w)| w.chars().count() > 2).map_or(0, |(i, _)| i);
     let mut new_words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
-    new_words[at] = "Замена-42".into();
+    new_words[at] = if block.wraps { "Замена-42 и ещё слово" } else { "Замена-42" }.into();
     let expected = new_words.join(" ");
 
     let before = render(doc, index, info);
-    let chars = diff_line(line, &expected);
     doc.begin_operation("probe").unwrap();
     let mut report = EditReport {
-        line: text.clone(),
+        before: text.clone(),
         expected: expected.clone(),
         outside: 0,
         outside_area: Rect::EMPTY,
@@ -118,22 +123,22 @@ fn try_edit(
         substitutes: vec![],
         problem: None,
     };
-    let mut affected = info.to_view.apply_rect(&line.bounds());
-    match replace_line(doc, model, line, &chars, Align::Left, &mut editor.fonts)
-        .and_then(|change| editor.apply(doc, index, model, &change.change).map(|()| change))
+    let mut affected = info.to_view.apply_rect(&block.quad().bounds());
+    match layout(doc, model, block, &block.diff(&expected), &block.frame(), &mut editor.fonts)
+        .and_then(|result| editor.apply(doc, index, model, &result.change).map(|()| result))
     {
-        Ok(change) => {
-            affected = affected.union(&info.to_view.apply_rect(&change.change.bounds));
-            report.substitutes = change.substitutes;
-            if !change.missing.is_empty() {
-                report.problem = Some(format!("no font for {:?}", change.missing));
+        Ok(result) => {
+            affected = affected.union(&info.to_view.apply_rect(&result.change.bounds));
+            report.substitutes = result.substitutes;
+            if !result.missing.is_empty() {
+                report.problem = Some(format!("no font for {:?}", result.missing));
             }
         }
         Err(e) => report.problem = Some(e.to_string()),
     }
 
     let after = render(doc, index, info);
-    let safe = affected.expand(2.0 + line.size * 0.35);
+    let safe = affected.expand(2.0 + block.size * 0.35);
     report.safe = safe;
     for y in 0..before.height {
         for x in 0..before.width {
@@ -147,12 +152,22 @@ fn try_edit(
         }
     }
     if report.problem.is_none() {
-        let again = find_lines(&read_page(doc, index).unwrap());
-        let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let wanted = squeeze(&expected);
-        if !again.iter().any(|l| squeeze(&l.text()) == wanted) {
-            let close = again.iter().map(Line::text).find(|t| t.contains("Замена") || t.contains("-42"));
-            report.problem = Some(format!("line not found after the edit, got {close:?}"));
+        let again = read_page(doc, index).unwrap();
+        // Lines below each other at the place of the block.
+        let here: String = find_lines(&again)
+            .iter()
+            .filter(|l| {
+                let middle = info.to_view.apply_rect(&l.bounds()).center();
+                l.dir == block.dir
+                    && middle.y > affected.y0
+                    && middle.y < affected.y1
+                    && middle.x > affected.x0
+                    && middle.x < affected.x1
+            })
+            .map(|l| letters(&l.text()))
+            .collect();
+        if !here.contains(&letters(&expected)) {
+            report.problem = Some(format!("the text reads differently after the edit: {here:?}"));
         }
     }
     if let Some((dir, name)) = out {
@@ -162,6 +177,32 @@ fn try_edit(
     }
     doc.abandon_operation().unwrap();
     report
+}
+
+/// Sets all lines of a paragraph anew; returns how many of them begin with the same word as before.
+fn same_breaks(doc: &Document, model: &PageModel, block: &TextBlock, editor: &mut Editor) -> (usize, usize) {
+    // Any change of the shape does that.
+    let frame = Frame { pitch: block.pitch + 1e-3, ..block.frame() };
+    let result = layout(doc, model, block, &block.unchanged(), &frame, &mut editor.fonts).unwrap();
+    let same = block.starts.iter().filter(|s| result.lines.iter().any(|l| l.chars.start == **s)).count();
+    if same < block.starts.len() && std::env::var_os("BREAKS").is_some() {
+        println!(
+            "      BREAKS {:?} {}/{} column {:.1}..{:.1} size {:.1}",
+            block.align,
+            same - 1,
+            block.starts.len() - 1,
+            block.left,
+            block.right,
+            block.size
+        );
+        let chars = block.unchanged();
+        for (i, line) in result.lines.iter().enumerate() {
+            let text: String = line.chars.clone().map(|i| chars[i].c).collect();
+            let old = block.lines.get(i).map(|l| (l.width(), l.text())).unwrap_or_default();
+            println!("        {:>6.1} {:<60} | {:>6.1} {}", line.edges.last().unwrap(), text, old.0, old.1);
+        }
+    }
+    (same - 1, block.starts.len() - 1)
 }
 
 fn main() {
@@ -180,6 +221,7 @@ fn main() {
         std::fs::create_dir_all(dir).unwrap();
     }
     let (mut all_found, mut all_total, mut edits, mut bad) = (0, 0, 0, 0);
+    let (mut kept, mut breaks, mut disturbed) = (0, 0, 0);
     for file in &files {
         let name = file.file_stem().unwrap().to_string_lossy().into_owned();
         let doc = match Document::open(file) {
@@ -198,50 +240,69 @@ fn main() {
             let start = Instant::now();
             let model = read_page(&doc, index).unwrap();
             let lines = find_lines(&model);
+            let blocks = find_blocks(&model, &lines);
             let elapsed = start.elapsed();
             let (found, total, missing) = compare_text(&doc, index, &model, &info);
             all_found += found;
             all_total += total;
             println!(
-                "  page {:>3}: {:>5} glyphs, {:>4} lines, {:>3} images, text match {found}/{total}, {:.1} ms{}",
+                "  page {:>3}: {:>5} glyphs, {:>4} lines, {:>3} blocks, {:>3} images, text match {found}/{total}, {:.1} ms{}",
                 index + 1,
                 model.glyphs.len(),
                 lines.len(),
+                blocks.len(),
                 model.images.len(),
                 elapsed.as_secs_f64() * 1e3,
                 if missing.is_empty() { String::new() } else { format!("  missing: {}", missing.join("; ")) }
             );
-            if print_lines {
-                for line in &lines {
+            for block in &blocks {
+                if print_lines {
                     println!(
-                        "      [{:>5.1}] {}{}",
-                        line.size,
-                        if line.hidden { "(hidden) " } else { "" },
-                        line.text()
+                        "      [{:>5.1}] {:?} {}: {}",
+                        block.size,
+                        block.align,
+                        block.lines.len(),
+                        block.lines.iter().map(|l| l.text()).collect::<Vec<_>>().join(" / ")
                     );
                 }
+                let same = layout(&doc, &model, block, &block.unchanged(), &block.frame(), &mut editor.fonts).unwrap();
+                if !same.change.remove.is_empty() || !same.change.runs.is_empty() {
+                    disturbed += 1;
+                    println!("      DISTURBED {:?}", block.text());
+                }
+                if block.wraps {
+                    let (same, all) = same_breaks(&doc, &model, block, &mut editor);
+                    kept += same;
+                    breaks += all;
+                }
             }
-            let candidates: Vec<&Line> = lines
-                .iter()
-                .filter(|l| !l.hidden && l.chars.iter().filter(|c| c.glyph.is_some()).count() >= 8)
-                .collect();
-            for pick in [candidates.len() / 3, candidates.len() * 4 / 5] {
-                let Some(line) = candidates.get(pick) else { continue };
-                let label = format!("{name}-p{}-{pick}", index + 1);
-                let target = out_dir.as_deref().map(|d| (d, label.as_str()));
-                let report = try_edit(&doc, index, &info, &model, line, &mut editor, target);
-                edits += 1;
-                if report.problem.is_some() || report.outside > 0 {
-                    bad += 1;
-                    println!("      EDIT {:?} -> {:?}", report.line, report.expected);
-                    println!("           allowed {:?}, changed {:?}", report.safe, report.outside_area);
-                    println!(
-                        "           pixels changed outside: {}; problem: {:?}; substitutes: {:?}",
-                        report.outside, report.problem, report.substitutes
-                    );
+            let long = |b: &&TextBlock| b.chars.iter().filter(|c| c.place.is_some()).count() >= 8;
+            let single: Vec<TextBlock> =
+                lines.iter().filter(|l| !l.hidden).map(|l| TextBlock::from_line(l.clone())).collect();
+            let single: Vec<&TextBlock> = single.iter().filter(long).collect();
+            let wrapping: Vec<&TextBlock> = blocks.iter().filter(|b| b.wraps).collect();
+            for (kind, list) in [("line", single), ("paragraph", wrapping)] {
+                for pick in [list.len() / 3, list.len() * 4 / 5] {
+                    let Some(block) = list.get(pick) else { continue };
+                    let label = format!("{name}-p{}-{kind}{pick}", index + 1);
+                    let target = out_dir.as_deref().map(|d| (d, label.as_str()));
+                    let report = try_edit(&doc, index, &info, &model, block, &mut editor, target);
+                    edits += 1;
+                    if report.problem.is_some() || report.outside > 0 {
+                        bad += 1;
+                        println!("      EDIT of a {kind}: {:?} -> {:?}", report.before, report.expected);
+                        println!("           allowed {:?}, changed {:?}", report.safe, report.outside_area);
+                        println!(
+                            "           pixels changed outside: {}; problem: {:?}; substitutes: {:?}",
+                            report.outside, report.problem, report.substitutes
+                        );
+                    }
                 }
             }
         }
     }
-    println!("text: {all_found}/{all_total} characters in place; edits: {edits}, with problems: {bad}");
+    println!(
+        "text: {all_found}/{all_total} characters in place; edits: {edits}, with problems: {bad}; \
+         disturbed without a change: {disturbed}; line breaks reproduced: {kept}/{breaks}"
+    );
 }

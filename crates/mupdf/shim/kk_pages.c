@@ -144,7 +144,7 @@ void kk_shield_page(fz_context *ctx, pdf_obj *page, pdf_obj *parent)
 	if (!pdf_dict_get(ctx, page, PDF_NAME(MediaBox)))
 		pdf_dict_put_rect(ctx, page, PDF_NAME(MediaBox), fz_make_rect(0, 0, 612, 792));
 	if (!pdf_dict_get(ctx, page, PDF_NAME(CropBox)) && pdf_dict_get_inheritable(ctx, parent, PDF_NAME(CropBox)))
-		pdf_dict_put(ctx, page, PDF_NAME(CropBox), pdf_dict_get(ctx, page, PDF_NAME(MediaBox)));
+		pdf_dict_put_drop(ctx, page, PDF_NAME(CropBox), pdf_deep_copy_obj(ctx, pdf_dict_get(ctx, page, PDF_NAME(MediaBox))));
 	if (!pdf_dict_get(ctx, page, PDF_NAME(Rotate)) && pdf_dict_get_inheritable(ctx, parent, PDF_NAME(Rotate)))
 		pdf_dict_put_int(ctx, page, PDF_NAME(Rotate), 0);
 	if (!pdf_dict_get(ctx, page, PDF_NAME(Resources)))
@@ -409,9 +409,10 @@ static void keep_inherited(fz_context *ctx, pdf_obj *page, pdf_obj *key)
 {
 	if (!pdf_dict_get(ctx, page, key))
 	{
+		/* A copy: the same dictionary in two places would be changed in both. */
 		pdf_obj *value = pdf_dict_get_inheritable(ctx, page, key);
 		if (value)
-			pdf_dict_put(ctx, page, key, value);
+			pdf_dict_put_drop(ctx, page, key, pdf_deep_copy_obj(ctx, value));
 	}
 }
 
@@ -541,6 +542,29 @@ int kk_forget_removed_pages(fz_context *ctx, pdf_document *doc)
 
 /* ---- images ---- */
 
+/* Compresses RGB samples as JPEG. */
+int kk_encode_jpeg(fz_context *ctx, const uint8_t *rgb, int width, int height, int quality, kk_bytes *out)
+{
+	fz_pixmap *pixmap = NULL;
+	fz_buffer *buf = NULL;
+	fz_var(pixmap);
+	fz_var(buf);
+	fz_try(ctx)
+	{
+		pixmap = fz_new_pixmap_with_data(ctx, fz_device_rgb(ctx), width, height, NULL, 0, width * 3, (unsigned char *)rgb);
+		buf = fz_new_buffer_from_pixmap_as_jpeg(ctx, pixmap, fz_default_color_params, quality, 0);
+		kk_bytes_from_buffer(ctx, out, buf);
+	}
+	fz_always(ctx)
+	{
+		fz_drop_buffer(ctx, buf);
+		fz_drop_pixmap(ctx, pixmap);
+	}
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
+
 typedef struct
 {
 	int width, height; /* pixels as stored */
@@ -564,7 +588,12 @@ int kk_add_image(fz_context *ctx, pdf_document *doc, const uint8_t *data, size_t
 		fz_image_resolution(image, &info->xres, &info->yres);
 		info->orientation = fz_image_orientation_matrix(ctx, image);
 		if (out)
+		{
+			/* MuPDF remembers objects it has added, even if an undo has taken them away since. */
+			pdf_drop_resource_tables(ctx, doc);
+			memset(&doc->resources, 0, sizeof doc->resources);
 			*out = pdf_add_image(ctx, doc, image);
+		}
 	}
 	fz_always(ctx)
 	{

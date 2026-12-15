@@ -8,7 +8,9 @@ use eframe::egui::{
     self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
     RichText, Sense, TextEdit, Ui, vec2,
 };
+use koko_engine::images::PictureSource;
 use koko_engine::pages::{PageId, PageKey};
+use koko_engine::pdf::Point;
 use koko_engine::render::Renderer;
 use koko_engine::session::{Notice, Phase, Session, Status};
 
@@ -40,6 +42,7 @@ const SHORTCUTS: &[(Modifiers, Key, UiCommand)] = &[
     (Modifiers::COMMAND, Key::Y, UiCommand::Redo),
     (Modifiers::COMMAND, Key::F, UiCommand::Find),
     (Modifiers::COMMAND, Key::W, UiCommand::CloseTab),
+    (Modifiers::COMMAND, Key::E, UiCommand::Edit),
 ];
 
 /// Message in the corner that disappears by itself.
@@ -183,9 +186,11 @@ impl App {
 
     /// Closes a document, after a question if there are unsaved changes.
     fn close_tab(&mut self, index: usize) {
-        let tab = &self.tabs[index];
+        let tab = &mut self.tabs[index];
+        let typed = tab.edit.has_changes();
+        tab.edit.finish(&tab.session);
         let status = tab.session.status();
-        if status.phase == Phase::Ready && (status.modified || status.busy.is_some()) {
+        if status.phase == Phase::Ready && (status.modified || typed || status.busy.is_some()) {
             self.active = index;
             if status.busy.is_none() {
                 self.question = Some(Question::Close { tab: tab.session.id(), name: tab.name(&status) });
@@ -205,6 +210,7 @@ impl App {
     /// Saves a document; asks for a name or a confirmation where necessary.
     fn save(&mut self, id: u64, confirmed: bool) {
         let Some(tab) = self.tab(id) else { return };
+        tab.edit.finish(&tab.session);
         let status = tab.session.status();
         if status.busy.is_some() || status.phase != Phase::Ready {
             return;
@@ -220,6 +226,7 @@ impl App {
 
     fn save_as(&mut self, id: u64) {
         let Some(tab) = self.tab(id) else { return };
+        tab.edit.finish(&tab.session);
         let status = tab.session.status();
         if status.busy.is_none() && status.phase == Phase::Ready {
             let damaged = status.needs_name && status.path.is_some();
@@ -255,6 +262,17 @@ impl App {
                         self.toast(ctx, "Файл с таким именем открыт в другой вкладке. Выберите другое имя.", true);
                     } else if let Some(tab) = self.tab(tab) {
                         tab.session.save_as(&files[0]);
+                    }
+                }
+                Purpose::Picture { tab, page, at, replace } => {
+                    let source = PictureSource::File(files.remove(0));
+                    let Some(tab) = self.tab(tab) else { continue };
+                    match replace {
+                        None => tab.session.add_picture(page, source, at),
+                        Some((key, picture)) => {
+                            tab.edit.await_replacement();
+                            tab.session.replace_picture(page, key, picture, source);
+                        }
                     }
                 }
                 Purpose::Extract { tab, pages } => {
@@ -330,6 +348,12 @@ impl App {
                             tab.view.go_to(at, 0.0);
                         }
                     }
+                    Notice::PictureAdded(page) => {
+                        if !tab.edit.active {
+                            tab.edit.set_active(true, &tab.session);
+                        }
+                        tab.edit.await_picture(page);
+                    }
                     Notice::PasswordNeeded { insertion, file, wrong } => {
                         let id = tab.session.id();
                         self.question =
@@ -351,7 +375,7 @@ impl App {
     fn quit(&mut self, ctx: &Context) {
         let unsettled = self.tabs.iter().position(|t| {
             let status = t.session.status();
-            status.phase == Phase::Ready && (status.modified || status.busy.is_some())
+            status.phase == Phase::Ready && (status.modified || t.edit.has_changes() || status.busy.is_some())
         });
         if unsettled.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             self.quitting = true;
@@ -387,6 +411,15 @@ impl App {
         if status.phase != Phase::Ready {
             return;
         }
+        // Text that is being edited has its own history; everything else begins with the text finished.
+        match command {
+            UiCommand::Undo | UiCommand::Redo if tab.edit.is_typing() => {
+                tab.edit.travel(command == UiCommand::Redo);
+                return;
+            }
+            UiCommand::Find => {}
+            _ => tab.edit.finish(&tab.session),
+        }
         let pages = &status.pages;
         let chosen = tab.thumbnails.chosen(pages, tab.view.current_page());
         // New pages come behind the last chosen one.
@@ -401,6 +434,17 @@ impl App {
             _ if status.busy.is_some() => {}
             UiCommand::Save => self.save(id, false),
             UiCommand::SaveAs => self.save_as(id),
+            UiCommand::Edit => tab.edit.set_active(!tab.edit.active, &tab.session),
+            UiCommand::AddPicture => {
+                let (page, at) = tab.middle(&status);
+                self.dialogs.ask(Purpose::Picture { tab: id, page, at, replace: None }, None);
+            }
+            UiCommand::ReplacePicture => {
+                if let Some((page, key, index)) = tab.edit.chosen_picture() {
+                    let replace = Some((key, index));
+                    self.dialogs.ask(Purpose::Picture { tab: id, page, at: None, replace }, None);
+                }
+            }
             UiCommand::Undo => {
                 tab.reveal_change = status.undo.is_some();
                 tab.session.undo();
@@ -465,7 +509,7 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
             tab.step_hit(false);
         }
-        if ctx.memory(|m| m.focused().is_some()) {
+        if ctx.memory(|m| m.focused().is_some()) || tab.edit.is_typing() {
             return;
         }
         let pages_active = tab.pages_active && tab.panel == Some(Panel::Pages);
@@ -481,6 +525,28 @@ impl App {
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.copy_selection(ctx);
         }
+        let pasted = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PasteImage(image) => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = pasted {
+            self.paste_picture(&image);
+        }
+    }
+
+    /// Puts a picture from the clipboard onto the page on screen.
+    fn paste_picture(&mut self, image: &egui::ColorImage) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let status = tab.session.status();
+        if status.pages.is_empty() || status.busy.is_some() {
+            return;
+        }
+        let (page, at) = tab.middle(&status);
+        let rgba: Vec<u8> = image.pixels().iter().flat_map(egui::Color32::to_srgba_unmultiplied).collect();
+        let [width, height] = image.resolution().map(|s| s as u32);
+        tab.session.add_picture(page, PictureSource::Pixels { width, height, rgba: Arc::new(rgba) }, at);
     }
 
     fn copy_selection(&mut self, ctx: &Context) {
@@ -519,9 +585,29 @@ impl App {
         }
         let (pictures, documents): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| files::is_picture(f));
         documents.iter().for_each(|f| self.open(f));
-        if !pictures.is_empty() {
-            self.join(pictures);
+        if pictures.is_empty() {
+            return;
         }
+        // Pictures land where they are dropped; without a document they become one.
+        match self.page_under_files(at) {
+            Some((page, place)) if documents.is_empty() => {
+                let tab = &mut self.tabs[self.active];
+                tab.edit.finish(&tab.session);
+                for picture in pictures {
+                    tab.session.add_picture(page, PictureSource::File(picture), Some(place));
+                }
+            }
+            _ => self.join(pictures),
+        }
+    }
+
+    /// The page where pictures would land that are being dragged over the window.
+    fn page_under_files(&self, at: Pos2) -> Option<(PageId, Point)> {
+        let tab = self.tabs.get(self.active)?;
+        let status = tab.session.status();
+        let ready = status.phase == Phase::Ready && status.busy.is_none();
+        let (page, place) = tab.view.locate_drop(at).filter(|_| ready)?;
+        Some((status.pages.entries.get(page)?.id, place))
     }
 
     // ---- parts of the window ----
@@ -571,6 +657,7 @@ impl App {
         self.show_toasts(&ctx);
         self.drop_hint(&ctx);
         self.update_title(&ctx);
+        self.tabs.iter_mut().for_each(|t| t.edit.end_frame(&ctx));
     }
 
     fn update_title(&mut self, ctx: &Context) {
@@ -673,6 +760,13 @@ impl App {
 
         let mut commands = Vec::new();
         self.toolbar(ui, &status, &mut commands);
+        if self.tabs[self.active].edit.active {
+            let tab = &mut self.tabs[self.active];
+            let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(8, 4));
+            egui::Panel::top("edit-bar").exact_size(40.0).frame(frame).show(ui, |ui| {
+                ui.horizontal_centered(|ui| tab.edit.bar(ui, &tab.session, &mut commands));
+            });
+        }
         self.progress(ui, &status);
         let mut wanted = Vec::new();
         let mut actions = Vec::new();
@@ -750,10 +844,12 @@ impl App {
         }
         self.settings.panel = tab.panel;
 
-        let Tab { view, session, finder, .. } = tab;
+        let Tab { view, session, finder, edit, .. } = tab;
+        let edit = Some(edit).filter(|e| e.active && status.busy.is_none());
         let highlights = |page: usize, key: PageKey| finder.highlights(session, page, key);
-        let main = egui::CentralPanel::no_frame()
-            .show(ui, |ui| view.show(ui, session, &status, &self.renderer, &mut self.cache, &highlights, &mut actions));
+        let main = egui::CentralPanel::no_frame().show(ui, |ui| {
+            view.show(ui, session, &status, &self.renderer, &mut self.cache, &highlights, edit, &mut actions)
+        });
         let mut tiles = main.inner;
         tiles.extend(wanted);
         self.renderer.set_wanted(session.shared(), tiles);
@@ -797,9 +893,17 @@ impl App {
                     None => format!("{what} ({keys})"),
                 };
                 let undo = hint("Отменить", status.undo, "Ctrl+Z");
-                button(ui, icon::UNDO, &undo, free && status.undo.is_some(), UiCommand::Undo);
+                let can_undo = status.undo.is_some() || tab.edit.can_travel(false);
+                button(ui, icon::UNDO, &undo, free && can_undo, UiCommand::Undo);
                 let redo = hint("Вернуть", status.redo, "Ctrl+Y");
-                button(ui, icon::REDO, &redo, free && status.redo.is_some(), UiCommand::Redo);
+                let can_redo = status.redo.is_some() || tab.edit.can_travel(true);
+                button(ui, icon::REDO, &redo, free && can_redo, UiCommand::Redo);
+                theme::divider(ui);
+                let editing = tab.edit.active;
+                if theme::icon_button(ui, icon::EDIT, "Править текст и картинки (Ctrl+E)", free, editing).clicked()
+                {
+                    commands.push(UiCommand::Edit);
+                }
                 theme::divider(ui);
                 tab.navigation(ui, status.pages.len(), show_arrows);
                 theme::divider(ui);
@@ -915,9 +1019,7 @@ impl App {
                 let name = file.file_name().unwrap_or_default().to_string_lossy();
                 ui.label(RichText::new(name).color(theme::weak(ui)));
                 ui.add_space(8.0);
-                let field = ui.add(
-                    TextEdit::singleline(&mut tab.password).password(true).hint_text("Пароль").desired_width(240.0),
-                );
+                let field = ui.add(theme::field(&mut tab.password, "Пароль").password(true).desired_width(240.0));
                 // Before asking for the focus again: that would hide that Enter was pressed.
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -961,11 +1063,17 @@ impl App {
         if ctx.input(|i| i.raw.hovered_files.is_empty()) {
             return;
         }
-        let over_pages = files::drag_position(ctx).is_some_and(|at| self.pages_area.contains(at));
+        let at = files::drag_position(ctx);
+        let over_pages = at.is_some_and(|at| self.pages_area.contains(at));
+        let pictures =
+            ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(files::is_picture)));
+        let on_page = pictures && at.is_some_and(|at| self.page_under_files(at).is_some());
         // The place among the pages is marked by the side panel itself.
         let (area, text) = if over_pages {
             let area = ctx.content_rect();
             (Rect::from_min_max(egui::pos2(self.pages_area.right(), area.top()), area.max), "Отпустите, чтобы вставить")
+        } else if on_page {
+            (ctx.content_rect(), "Отпустите, чтобы добавить картинку на страницу")
         } else {
             (ctx.content_rect(), "Отпустите, чтобы открыть")
         };
@@ -997,6 +1105,8 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
             item(ui, icon::PAGE, "Вставить пустую страницу", "", UiCommand::InsertBlank);
             item(ui, icon::ADD, "Вставить страницы из файлов…", "", UiCommand::InsertFiles);
             item(ui, icon::JOIN, "Соединить файлы в новый документ…", "", UiCommand::Join);
+            ui.separator();
+            item(ui, icon::PICTURE, "Добавить картинку на страницу…", "", UiCommand::AddPicture);
         });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Другие действия"));
     response.on_hover_text("Другие действия");

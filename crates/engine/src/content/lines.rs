@@ -70,6 +70,11 @@ impl Line {
         self.glyphs.last().map_or(0.0, |g| g.x + g.width)
     }
 
+    /// Right edge without spaces at the end, which hang over the edge of their column.
+    pub fn visible_width(&self) -> f32 {
+        self.chars.iter().rev().find(|c| !c.c.is_whitespace()).map_or(0.0, |c| c.x1)
+    }
+
     /// Point on the page at `x` along the baseline and `y` above it.
     pub fn at(&self, x: f32, y: f32) -> Point {
         Point::new(self.origin.x + self.dir.x * x - self.dir.y * y, self.origin.y + self.dir.y * x + self.dir.x * y)

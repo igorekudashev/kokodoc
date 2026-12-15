@@ -16,6 +16,9 @@ use super::model::*;
 const MAX_FORM_DEPTH: usize = 12;
 const MAX_GLYPHS: usize = 2_000_000;
 const MAX_FORM_BYTES: usize = 512 << 20;
+/// Drawings can have millions of lines; tables have fewer.
+const MAX_EDGES: usize = 2_000;
+const MAX_RULES: usize = 20_000;
 
 /// Builds the model of a page.
 pub fn read_page(doc: &Document, index: usize) -> Result<PageModel> {
@@ -143,6 +146,7 @@ impl<'d> Interpreter<'d> {
         let mut lexer = Lexer::new(&data);
         let mut operands = Vec::new();
         self.model.scope_starts.push((initial.ctm, initial.clip));
+        self.model.scope_ends.push(ScopeEnd { ctm: initial.ctm, clip: initial.clip, open: 0 });
         let mut s = initial;
         let mut stack: Vec<Saved> = Vec::new();
         let (mut tm, mut tlm) = (Matrix::IDENTITY, Matrix::IDENTITY);
@@ -150,6 +154,9 @@ impl<'d> Interpreter<'d> {
         let mut open_show: Option<usize> = None;
         let mut shared: Option<Arc<TextState>> = None;
         let mut path = Rect::EMPTY;
+        // Straight edges of the path, for finding borders of tables.
+        let mut edges: Vec<Rect> = Vec::new();
+        let mut last_point = Point::default();
         let mut clip_pending = false;
         let mut local_fonts: HashMap<String, Option<usize>> = HashMap::new();
         let font_dict = resources.as_ref().and_then(|r| r.get("Font"));
@@ -204,7 +211,15 @@ impl<'d> Interpreter<'d> {
                 }
 
                 Op::MoveTo | Op::LineTo => {
-                    path.include(Point::new(num(0), num(1)));
+                    let point = Point::new(num(0), num(1));
+                    path.include(point);
+                    if op == Op::LineTo && edges.len() < MAX_EDGES {
+                        let mut edge = Rect::EMPTY;
+                        edge.include(last_point);
+                        edge.include(point);
+                        edges.push(edge);
+                    }
+                    last_point = point;
                 }
                 Op::CurveTo | Op::CurveShort => {
                     for i in 0..operands.len() / 2 {
@@ -212,8 +227,16 @@ impl<'d> Interpreter<'d> {
                     }
                 }
                 Op::Rect => {
-                    path.include(Point::new(num(0), num(1)));
-                    path.include(Point::new(num(0) + num(2), num(1) + num(3)));
+                    let mut area = Rect::EMPTY;
+                    area.include(Point::new(num(0), num(1)));
+                    area.include(Point::new(num(0) + num(2), num(1) + num(3)));
+                    path = path.union(&area);
+                    if edges.len() < MAX_EDGES {
+                        edges.push(Rect { y1: area.y0, ..area });
+                        edges.push(Rect { y0: area.y1, ..area });
+                        edges.push(Rect { x1: area.x0, ..area });
+                        edges.push(Rect { x0: area.x1, ..area });
+                    }
                 }
                 Op::ClosePath => {}
                 Op::Clip => clip_pending = true,
@@ -227,12 +250,14 @@ impl<'d> Interpreter<'d> {
                         };
                         clip_pending = false;
                     }
-                    if &data[range.end - 1..range.end] != b"n"
-                        && let Some(top) = stack.last_mut()
-                    {
-                        top.paints += 1;
+                    if &data[range.end - 1..range.end] != b"n" {
+                        if let Some(top) = stack.last_mut() {
+                            top.paints += 1;
+                        }
+                        self.rules(&edges, &s.ctm);
                     }
                     path = Rect::EMPTY;
+                    edges.clear();
                 }
                 Op::Shading => {
                     if let Some(top) = stack.last_mut() {
@@ -381,9 +406,24 @@ impl<'d> Interpreter<'d> {
                 Op::BeginMarked | Op::EndMarked | Op::Other => {}
             }
         }
+        self.model.scope_ends[scope] = ScopeEnd { ctm: s.ctm, clip: s.clip, open: stack.len() };
         // Blocks left open by a damaged stream end with it.
         for saved in &stack {
             self.close_block(saved, data.len());
+        }
+    }
+
+    /// Remembers the horizontal and vertical edges of a path that was drawn.
+    fn rules(&mut self, edges: &[Rect], ctm: &Matrix) {
+        for edge in edges {
+            if self.model.rules.len() >= MAX_RULES {
+                return;
+            }
+            let on_page = ctm.apply_rect(edge);
+            let (width, height) = (on_page.width(), on_page.height());
+            if width.min(height) < 1.0 && width.max(height) > 5.0 {
+                self.model.rules.push(on_page);
+            }
         }
     }
 

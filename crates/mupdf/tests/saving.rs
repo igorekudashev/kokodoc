@@ -29,6 +29,32 @@ fn repeated_saves_only_append() {
     }
 }
 
+/// Changing a part of a copy must not reach the original, not even when the change is taken back.
+#[test]
+fn copies_share_nothing() {
+    let doc = sample();
+    doc.enable_journal().unwrap();
+    let mut number = 0;
+    doc.operation("prepare", |d| {
+        let (outer, inner) = (d.new_dict()?, d.new_dict()?);
+        inner.set("One", &d.new_int(1)?)?;
+        outer.set("Inner", &inner)?;
+        number = d.add_object(&outer)?.number().unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let original = || doc.object(number).unwrap().get("Inner").unwrap().len();
+
+    doc.begin_operation("change a copy").unwrap();
+    let copy = doc.add_object(&doc.object(number).unwrap().copy().unwrap()).unwrap();
+    let inner = copy.get("Inner").unwrap();
+    inner.set("Two", &doc.add_object(&doc.new_int(2).unwrap()).unwrap()).unwrap();
+    assert_eq!((inner.len(), original()), (2, 1));
+    drop((inner, copy));
+    doc.abandon_operation().unwrap();
+    assert_eq!(original(), 1);
+}
+
 /// The same scenario for both file layouts: classic tables and compressed object streams.
 #[test]
 fn undo_works_across_saves() {

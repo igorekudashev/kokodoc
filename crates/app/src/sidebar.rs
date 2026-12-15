@@ -18,7 +18,7 @@ use crate::commands::UiCommand;
 use crate::messages;
 use crate::scroll::Axis;
 use crate::theme::{self, ACCENT, icon};
-use crate::tiles::TileCache;
+use crate::tiles::{Spot, TileCache};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -254,7 +254,7 @@ impl Thumbnails {
         painter.rect_filled(cell.shrink2(vec2(4.0, 0.0)).translate(vec2(0.0, -4.0)), 6.0, fill);
         painter.rect_filled(rect, 0.0, Color32::WHITE);
         let scale = zoom * ppp;
-        cache.paint(&painter.with_clip_rect(rect.intersect(painter.clip_rect())), entry, rect, scale);
+        cache.paint(&painter.with_clip_rect(rect.intersect(painter.clip_rect())), entry, rect, scale, Spot::Panel);
         let stroke = if is_current { Stroke::new(2.0, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
         painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
         painter.text(
@@ -267,6 +267,9 @@ impl Thumbnails {
         // A thumbnail is one picture whatever the page consists of.
         let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
         let needed = cache.needed(view.session.id(), view.renderer, entry, scale, whole);
+        if needed.iter().all(|(_, missing)| !missing) {
+            cache.is_complete(entry, Spot::Panel);
+        }
         needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id).collect()
     }
 

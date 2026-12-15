@@ -1,12 +1,14 @@
 //! The document thread: carries out commands one after the other and keeps the history of changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, Result};
 
+use crate::content::Editor;
+use crate::drafts::{self, OUTDATED, OpenDraft, PictureEdit};
 use crate::edits::{self, Edit, Insertion, NewFile, PasswordNeeded};
 use crate::pages::{FileId, PageEntry, PageId, PageKey, PageSource, PageTable};
 use crate::readers::{Contents, Source};
@@ -63,6 +65,10 @@ pub(crate) struct Actor {
     saved_at: Option<usize>,
     /// A copy of the document is being written by another thread.
     pub(crate) writing: bool,
+    /// Changes contents of pages; knows the objects it has made in this document.
+    pub(crate) editor: Editor,
+    /// Text that is being edited right now.
+    pub(crate) draft: Option<OpenDraft>,
 }
 
 const FIRST_MEASURED: usize = 64;
@@ -78,9 +84,16 @@ impl Actor {
             Ok(None) => return,
             Err(e) => return shared.update(|s| s.phase = Phase::Failed(e.message)),
         };
-        while let Ok(command) = commands.recv() {
+        let mut waiting = VecDeque::new();
+        while let Some(command) = waiting.pop_front().or_else(|| commands.recv().ok()) {
             if matches!(command, Command::Close) {
                 break;
+            }
+            waiting.extend(commands.try_iter());
+            // Somebody who types fast only needs to see the latest version.
+            let next = waiting.iter().find(|c| !matches!(c, Command::List(_) | Command::Read(_)));
+            if matches!((&command, next), (Command::Draft(..), Some(Command::Draft(..)))) {
+                continue;
             }
             actor.execute(command);
         }
@@ -101,12 +114,21 @@ impl Actor {
             Command::Written(action, path, result) => self.written(action, path, result),
             // While a copy is being written, the document has to stay as it is.
             _ if self.writing => {}
-            Command::Edit(edit) => self.edit(edit),
-            Command::Undo => self.travel(false),
-            Command::Redo => self.travel(true),
-            Command::Save => self.save(),
-            Command::SaveAs(path) => self.save_as(path),
-            Command::Extract(pages, path) => self.extract(&pages, path),
+            Command::Draft(edit, number) => self.draft(&edit, number),
+            Command::FinishDraft(keep) => self.finish_draft(keep),
+            Command::ChangeText(edit) => self.change_text(&edit),
+            other => {
+                self.finish_draft(true);
+                match other {
+                    Command::Edit(edit) => self.edit(edit),
+                    Command::Undo => self.travel(false),
+                    Command::Redo => self.travel(true),
+                    Command::Save => self.save(),
+                    Command::SaveAs(path) => self.save_as(path),
+                    Command::Extract(pages, path) => self.extract(&pages, path),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -126,6 +148,8 @@ impl Actor {
             position: 0,
             saved_at: Some(0),
             writing: false,
+            editor: Editor::default(),
+            draft: None,
         }
     }
 
@@ -266,7 +290,9 @@ impl Actor {
     }
 
     pub(crate) fn fail(&self, action: Action, error: Error) {
-        self.shared.notify(Notice::Failed(action, error.message));
+        if error.message != OUTDATED {
+            self.shared.notify(Notice::Failed(action, error.message));
+        }
     }
 
     fn edit(&mut self, edit: Edit) {
@@ -282,6 +308,19 @@ impl Actor {
             Edit::Blank { before } => {
                 self.change(action, |doc, entries| edits::insert_blank(doc, entries, before));
                 self.announce_new();
+            }
+            Edit::Picture(page, edit) => {
+                let mut editor = std::mem::take(&mut self.editor);
+                let result = self
+                    .try_change(action, |doc, entries| drafts::change_picture(doc, &mut editor, entries, page, &edit));
+                self.editor = editor;
+                match result {
+                    Err(e) => self.fail(action, e),
+                    Ok(()) if matches!(edit, PictureEdit::Add { .. }) => {
+                        self.shared.notify(Notice::PictureAdded(page));
+                    }
+                    Ok(()) => {}
+                }
             }
             Edit::Files(insertion) => {
                 let mut added = Vec::new();
@@ -337,8 +376,6 @@ impl Actor {
         if self.doc.undo_state()?.0 == before {
             return Ok(()); // nothing to change
         }
-        self.steps.truncate(self.position);
-        self.saved_at = self.saved_at.filter(|&at| at <= self.position);
         let old = std::mem::replace(&mut self.pages.entries, entries);
         if action == Action::RotatePages {
             let mut texts = self.shared.text_index.lock().unwrap();
@@ -349,10 +386,21 @@ impl Actor {
         }
         let pages = OldPages::new(old, &self.pages.entries);
         let structural = matches!(pages, OldPages::All(_));
-        self.steps.push(Step { action, pages });
-        self.position += 1;
+        self.add_step(Step { action, pages });
         self.publish(structural);
         Ok(())
+    }
+
+    fn add_step(&mut self, step: Step) {
+        self.steps.truncate(self.position);
+        self.saved_at = self.saved_at.filter(|&at| at <= self.position);
+        self.steps.push(step);
+        self.position += 1;
+    }
+
+    /// Adds a finished operation to the history. `old`: how the changed pages looked before.
+    pub(crate) fn remember(&mut self, action: Action, old: Vec<(usize, PageEntry)>) {
+        self.add_step(Step { action, pages: OldPages::Some(old) });
     }
 
     fn travel(&mut self, forward: bool) {
@@ -369,7 +417,7 @@ impl Actor {
     }
 
     pub(crate) fn is_modified(&self) -> bool {
-        self.saved_at != Some(self.position)
+        self.saved_at != Some(self.position) || self.draft.as_ref().is_some_and(OpenDraft::is_applied)
     }
 
     /// The file on disk now is what is in memory.

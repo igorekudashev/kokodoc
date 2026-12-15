@@ -1,0 +1,290 @@
+//! Changing what is on a page, the way the interface does it.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use common::{Opened, build, save, temp};
+use koko_engine::content::Align;
+use koko_engine::images::PictureSource;
+use koko_engine::objects::{Draft, EditChar, Grouping, PageObjects, Shape, Text, TextEdit, TextTarget};
+use koko_engine::pages::PageKey;
+use koko_engine::pdf::sysfont::system_fonts;
+use koko_engine::pdf::{Document, Matrix, Point};
+use koko_engine::session::{Action, Notice};
+
+const PARAGRAPH: [&str; 4] = [
+    "The quick brown fox jumps over the lazy dog and runs away from",
+    "the village, because nobody there wants to feed a fox any more.",
+    "Later it comes back at night and finds an open door in front of",
+    "the old house.",
+];
+
+/// An upright page with a paragraph, and one whose content turns the axes around like Chrome does and is
+/// rotated by a quarter.
+fn sample(name: &str) -> PathBuf {
+    let path = temp(name);
+    let lines = |top: f32, step: f32| {
+        let line = |(i, l): (usize, &&str)| format!("1 0 0 1 72 {} Tm ({l}) Tj ", top + step * i as f32);
+        PARAGRAPH.iter().enumerate().map(line).collect::<String>()
+    };
+    let plain = format!("0 g BT /F1 12 Tf {} ET", lines(700.0, -14.4));
+    let turned =
+        format!("1 0 0 -1 0 842 cm 0 0 595 842 re W n 0 g BT /F1 12 Tf 1 0 0 -1 72 100 Tm ({}) Tj ET", PARAGRAPH[0]);
+    let doc = build(&[([595.0, 842.0], plain), ([595.0, 842.0], turned)]);
+    doc.page_object(1).unwrap().set("Rotate", &doc.new_int(90).unwrap()).unwrap();
+    save(&doc, &path, None);
+    path
+}
+
+fn objects(doc: &Opened, page: usize, grouping: Grouping) -> (PageKey, Arc<PageObjects>) {
+    let key = doc.session.status().pages.entries[page].key;
+    let mut found = None;
+    doc.wait("the objects of a page", |_| doc.session.page_objects(key, grouping).is_some());
+    found = doc.session.page_objects(key, grouping).or(found);
+    (key, found.unwrap())
+}
+
+fn texts(doc: &Opened, page: usize) -> Vec<String> {
+    objects(doc, page, Grouping::Paragraphs).1.texts.iter().map(|t| t.chars.iter().collect()).collect()
+}
+
+fn unchanged(text: &Text) -> Vec<EditChar> {
+    let char = |(i, &c)| EditChar { c, keep: Some(i), like: Some(i), face: None, size: None, color: None };
+    text.chars.iter().enumerate().map(char).collect()
+}
+
+fn typed(text: &str, like: Option<usize>) -> Vec<EditChar> {
+    text.chars().map(|c| EditChar { c, keep: None, like, face: None, size: None, color: None }).collect()
+}
+
+fn shape() -> Shape {
+    Shape { offset: Point::new(0.0, 0.0), align: Align::Left, left: 0.0, right: 0.0, wraps: false, pitch: 14.4 }
+}
+
+fn wait_draft(doc: &Opened, number: u64) -> Arc<Draft> {
+    doc.wait("the draft", |_| doc.session.draft().is_some_and(|d| d.number == number));
+    doc.session.draft().unwrap()
+}
+
+fn arial() -> usize {
+    let face = system_fonts().find_in_family("Arial", false, false).unwrap();
+    system_fonts().faces().iter().position(|f| std::ptr::eq(f, face)).unwrap()
+}
+
+#[test]
+fn text_is_added_where_the_user_clicks() {
+    let path = sample("content-new.pdf");
+    let doc = Opened::file(&path);
+    for page in 0..2 {
+        let id = doc.ids()[page];
+        let before = texts(&doc, page);
+        let target = TextTarget::New { at: Point::new(200.0, 300.0) };
+        let mut edit = TextEdit { page: id, target, chars: typed("Прив", None), shape: shape() };
+        edit.chars.iter_mut().for_each(|c| (c.face, c.size, c.color) = (Some(arial()), Some(20.0), Some([200, 0, 0])));
+        doc.session.draft_text(edit.clone(), 1);
+        assert_eq!(wait_draft(&doc, 1).lines.len(), 1);
+        // The next version replaces the first one.
+        let mut more = typed("ет\nмир", None);
+        more.iter_mut().for_each(|c| (c.face, c.size, c.color) = (Some(arial()), Some(20.0), Some([200, 0, 0])));
+        edit.chars.extend(more);
+        doc.session.draft_text(edit, 2);
+        let draft = wait_draft(&doc, 2);
+        assert_eq!((draft.lines.len(), draft.missing.len(), draft.problem.clone()), (2, 0, None));
+        let first = &draft.lines[0];
+        assert!((first.origin.x - 200.0).abs() < 0.1 && (first.origin.y - 300.0).abs() < 0.1, "{first:?}");
+        assert!((first.dir.x - 1.0).abs() < 1e-4, "text stands upright, also on a turned page");
+        assert!((draft.lines[1].origin.y - 314.4).abs() < 0.1);
+        doc.session.finish_draft(true);
+        let status = doc.wait("the step", |s| s.undo == Some(Action::AddText));
+        assert!(status.modified && doc.session.draft().is_none());
+
+        let found = objects(&doc, page, Grouping::Lines).1;
+        let new = found.texts.iter().find(|t| t.chars.iter().collect::<String>() == "Привет").expect("the new text");
+        assert_eq!((new.looks[0].family.as_str(), new.looks[0].size, new.looks[0].color), ("Arial", 20.0, [200, 0, 0]));
+        assert!((new.lines[0].origin.x - 200.0).abs() < 0.1 && (new.lines[0].origin.y - 300.0).abs() < 0.1);
+        doc.session.undo();
+        doc.wait("undo", |s| s.undo.is_none());
+        assert_eq!(texts(&doc, page), before);
+        doc.session.redo();
+        doc.session.undo();
+        doc.wait("undo again", |s| s.redo.is_some());
+    }
+}
+
+#[test]
+fn a_paragraph_wraps_again_when_words_are_added() {
+    let path = sample("content-paragraph.pdf");
+    let doc = Opened::file(&path);
+    let (key, found) = objects(&doc, 0, Grouping::Paragraphs);
+    let [text] = &found.texts[..] else { panic!("one paragraph was expected, got {}", found.texts.len()) };
+    assert_eq!((text.lines.len(), text.chars.iter().collect::<String>()), (4, PARAGRAPH.join(" ")));
+
+    let target = TextTarget::Existing { key, grouping: Grouping::Paragraphs, index: 0 };
+    let at = text.chars.iter().collect::<String>().find("village").unwrap();
+    let mut chars = unchanged(text);
+    chars.splice(at..at, typed("small quiet ", Some(at)));
+    let edit = TextEdit { page: doc.ids()[0], target, chars, shape: text.shape };
+    doc.session.draft_text(edit, 7);
+    let draft = wait_draft(&doc, 7);
+    let expected = PARAGRAPH.join(" ").replace("village", "small quiet village");
+    let lines: Vec<&str> = draft.lines.iter().map(|l| expected[l.chars.clone()].trim()).collect();
+    assert_eq!(lines[0], PARAGRAPH[0], "lines above the change stay");
+    assert!(
+        lines[1].starts_with("the small quiet village,") && lines[2].starts_with("any more. Later it"),
+        "{lines:?}"
+    );
+    assert_eq!(draft.lines[1].origin, text.lines[1].origin);
+    doc.session.finish_draft(true);
+    doc.wait("the step", |s| s.undo == Some(Action::EditText));
+    assert_eq!(texts(&doc, 0), std::slice::from_ref(&expected));
+
+    doc.session.save();
+    doc.wait("saving", |s| !s.modified);
+    let saved = Document::open(&path).unwrap();
+    let on_disk: String = saved.page_text(0, None).unwrap().chars.iter().map(|c| c.c).collect();
+    assert!(on_disk.contains("small quiet village"), "{on_disk}");
+}
+
+#[test]
+fn an_abandoned_text_leaves_no_trace() {
+    let path = sample("content-abandoned.pdf");
+    let doc = Opened::file(&path);
+    let keys = doc.keys();
+    let target = TextTarget::New { at: Point::new(100.0, 400.0) };
+    for number in 1..200 {
+        let chars = typed(&"слово ".repeat(number), None);
+        let edit = TextEdit { page: doc.ids()[0], target: target.clone(), chars, shape: shape() };
+        doc.session.draft_text(edit, number as u64);
+    }
+    // Versions that were overtaken are skipped.
+    wait_draft(&doc, 199);
+    assert!(doc.session.status().modified);
+    doc.session.finish_draft(false);
+    let status = doc.wait("the end", |s| !s.modified);
+    assert_eq!((status.undo, doc.keys()), (None, keys));
+    assert_eq!(texts(&doc, 0), [PARAGRAPH.join(" ")]);
+}
+
+fn picture(name: &str) -> PictureSource {
+    PictureSource::File(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name))
+}
+
+/// Colour of the page at a point in view space.
+fn color_at(doc: &Opened, page: usize, x: f32, y: f32) -> [u8; 3] {
+    let width = doc.session.status().pages.entries[page].width as u32 / 4;
+    let rgba = doc.draw(page);
+    let at = ((y / 4.0) as u32 * width + (x / 4.0) as u32) as usize * 4;
+    rgba[at..at + 3].try_into().unwrap()
+}
+
+fn is_like(a: [u8; 3], b: [u8; 3]) -> bool {
+    a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) < 30)
+}
+
+const RED: [u8; 3] = [220, 30, 30];
+const BLUE: [u8; 3] = [30, 60, 220];
+const GREEN: [u8; 3] = [0, 160, 0];
+const WHITE: [u8; 3] = [255; 3];
+
+#[test]
+fn pictures_are_added_moved_replaced_and_removed() {
+    let path = sample("content-pictures.pdf");
+    let doc = Opened::file(&path);
+    for page in 0..2 {
+        let id = doc.ids()[page];
+        doc.session.add_picture(id, picture("turned.jpg"), Some(Point::new(250.0, 350.0)));
+        let notices = doc.settle();
+        assert!(matches!(notices[..], [Notice::PictureAdded(p)] if p == id), "{notices:?}");
+        let (key, found) = objects(&doc, page, Grouping::Lines);
+        let [added] = &found.pictures[..] else { panic!("page {page}: {:?}", found.pictures) };
+        let bounds = added.quad().bounds();
+        assert!((bounds.center().x - 250.0).abs() < 1.0 && (bounds.center().y - 350.0).abs() < 1.0);
+        assert!((bounds.height() / bounds.width() - 2.0).abs() < 0.01, "it stands upright: {bounds:?}");
+        let (x, y) = (250.0, 350.0);
+        let (top, bottom) = (y - bounds.height() / 4.0, y + bounds.height() / 4.0);
+        assert!(is_like(color_at(&doc, page, x, top), RED) && is_like(color_at(&doc, page, x, bottom), BLUE));
+
+        // To another place and half as large.
+        let move_by = Matrix { a: 0.5, b: 0.0, c: 0.0, d: 0.5, e: 0.0, f: 0.0 };
+        doc.session.place_picture(id, key, 0, added.matrix.then(&move_by));
+        doc.wait("moving", |s| s.undo == Some(Action::ChangePicture));
+        assert_eq!(color_at(&doc, page, x, top + 40.0), WHITE);
+        assert!(is_like(color_at(&doc, page, x / 2.0, top / 2.0), RED));
+        // A request for the old state of the page is ignored.
+        doc.session.remove_picture(id, key, 0);
+        assert!(doc.settle().is_empty());
+
+        let (key, found) = objects(&doc, page, Grouping::Lines);
+        let frame = found.pictures[0].quad().bounds();
+        doc.session.replace_picture(id, key, 0, picture("half.png"));
+        doc.settle();
+        let (key, found) = objects(&doc, page, Grouping::Lines);
+        let new = found.pictures[0].quad().bounds();
+        assert!((new.width() - frame.width()).abs() < 0.1 && (new.center().y - frame.center().y).abs() < 0.1);
+        let (left, right) = (new.x0 + new.width() / 4.0, new.x1 - new.width() / 4.0);
+        assert!(
+            is_like(color_at(&doc, page, left, new.center().y), GREEN),
+            "{:?}",
+            color_at(&doc, page, left, new.center().y)
+        );
+        assert_eq!(color_at(&doc, page, right, new.center().y), WHITE, "the transparent half shows the paper");
+
+        doc.session.remove_picture(id, key, 0);
+        doc.wait("removing", |s| s.undo == Some(Action::DeletePicture));
+        assert!(objects(&doc, page, Grouping::Lines).1.pictures.is_empty());
+        assert_eq!(color_at(&doc, page, left, new.center().y), WHITE);
+        (0..4).for_each(|_| doc.session.undo());
+        doc.wait("undo", |s| s.undo.is_none());
+    }
+}
+
+#[test]
+fn a_removed_picture_does_not_stay_in_the_file() {
+    let (path, copy) = (sample("content-remove.pdf"), temp("content-removed.pdf"));
+    let doc = Opened::file(&path);
+    let id = doc.ids()[0];
+    let size = |path: &Path| std::fs::metadata(path).unwrap().len();
+    let empty = size(&path);
+    doc.session.add_picture(id, picture("turned.jpg"), None);
+    doc.session.save();
+    doc.wait("saving", |s| s.undo.is_some() && !s.modified);
+    assert!(size(&path) > empty + 2000);
+    let key = objects(&doc, 0, Grouping::Lines).0;
+    doc.session.remove_picture(id, key, 0);
+    doc.session.save_as(&copy);
+    doc.wait("saving a copy", |s| s.path.as_deref() == Some(&copy));
+    assert!(size(&copy) < empty + 500, "{} bytes, {empty} before", size(&copy));
+}
+
+/// MuPDF remembers pictures it has added; after an undo the object it remembers is gone.
+#[test]
+fn the_same_picture_can_be_added_again_after_undo() {
+    let path = sample("content-again.pdf");
+    let doc = Opened::file(&path);
+    for _ in 0..2 {
+        doc.session.add_picture(doc.ids()[0], picture("turned.jpg"), Some(Point::new(250.0, 350.0)));
+        doc.wait("adding", |s| s.undo == Some(Action::AddPicture));
+        assert!(is_like(color_at(&doc, 0, 250.0, 300.0), RED));
+        doc.session.undo();
+        doc.wait("undo", |s| s.undo.is_none());
+    }
+}
+
+#[test]
+fn webp_and_odd_png_files_are_understood() {
+    let path = sample("content-formats.pdf");
+    let doc = Opened::file(&path);
+    for (name, expected) in [("photo.webp", RED), ("palette.png", GREEN), ("interlaced.png", BLUE)] {
+        doc.session.add_picture(doc.ids()[0], picture(name), Some(Point::new(300.0, 400.0)));
+        let notices = doc.settle();
+        assert!(matches!(notices[..], [Notice::PictureAdded(_)]), "{name}: {notices:?}");
+        let color = color_at(&doc, 0, 300.0, 400.0);
+        assert!(is_like(color, expected), "{name}: {color:?}");
+        doc.session.undo();
+        doc.settle();
+    }
+    doc.session.add_picture(doc.ids()[0], PictureSource::Data(Arc::new(b"no picture".to_vec())), None);
+    assert!(matches!(doc.settle()[..], [Notice::Failed(Action::AddPicture, _)]));
+}

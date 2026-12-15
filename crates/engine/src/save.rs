@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use koko_mupdf::{Document, Encryption, Error, Result, SaveOptions, SaveProgress};
 
 use crate::actor::Actor;
+use crate::content::Editor;
 use crate::edits::{WRONG_PASSWORD, io_message};
 use crate::pages::PageId;
 use crate::readers::{Contents, Source};
@@ -87,6 +88,7 @@ impl Actor {
         }
         doc.enable_journal()?;
         self.doc = doc;
+        self.editor = Editor::default();
         self.base = Some(source);
         self.base_file = Some(repaired);
         Ok(())
@@ -223,6 +225,7 @@ impl Actor {
         doc.enable_journal()?;
         let info = doc.info()?;
         self.doc = doc;
+        self.editor = Editor::default();
         self.base = Some(source);
         self.base_file = None;
         self.path = Some(file.to_owned());

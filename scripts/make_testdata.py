@@ -1,10 +1,14 @@
-"""Generates large test files into testdata/generated/heavy (not stored in git).
+"""Generates test files into testdata/generated (not stored in git).
 
-Usage: .tools\\venv\\Scripts\\python.exe scripts\\make_testdata.py [book] [scans] [formats] [drawing] [special] [huge]
-Without arguments everything except "huge" is created; "huge" makes two files of more than 4 GB.
+Usage: .tools\\venv\\Scripts\\python.exe scripts\\make_testdata.py [real] [special] [book] [scans] [formats] [drawing] [huge]
+
+"real" holds ordinary documents: a page printed by Edge and the PDF files that installed programs bring along (they
+differ from computer to computer). "special" holds small files with unusual properties. The others are large and go
+to "heavy". Without arguments everything except "huge" is created; "huge" makes two files of more than 4 GB.
 """
 import io
 import math
+import os
 import pathlib
 import random
 import subprocess
@@ -73,6 +77,31 @@ def sentence(rng):
     return ' '.join(words).capitalize() + '.'
 
 
+def print_page(source, target):
+    """Prints an HTML file to a PDF with Edge."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as profile:
+        subprocess.run([EDGE, '--headless', '--disable-gpu', '--no-first-run', f'--user-data-dir={profile}',
+                        '--no-pdf-header-footer', f'--print-to-pdf={target}', source.as_uri()],
+                       check=True, capture_output=True)
+        for _ in range(100):
+            if target.exists() and target.stat().st_size:
+                break
+            time.sleep(0.1)
+
+
+def make_real():
+    out = OUT.parent / 'real'
+    out.mkdir(exist_ok=True)
+    print_page(ROOT / 'testdata' / 'article.html', out / 'edge-article.pdf')
+    for root in (os.environ.get('ProgramFiles'), os.environ.get('ProgramFiles(x86)')):
+        for folder, _, files in os.walk(root or ''):
+            for file in files:
+                source = pathlib.Path(folder, file)
+                if source.suffix.lower() == '.pdf' and source.stat().st_size < 50 << 20:
+                    name = '_'.join(source.relative_to(root).parts).replace(' ', '_')
+                    (out / name).write_bytes(source.read_bytes())
+
+
 def make_book(pages=10_000):
     """Text pages printed by Edge, repeated with separate contents, page numbers and an outline."""
     rng = random.Random(1)
@@ -86,13 +115,7 @@ def make_book(pages=10_000):
     with tempfile.TemporaryDirectory() as tmp:
         source, printed = pathlib.Path(tmp) / 'book.html', pathlib.Path(tmp) / 'book.pdf'
         source.write_text('\n'.join(html), encoding='utf-8')
-        subprocess.run([EDGE, '--headless', '--disable-gpu', '--no-first-run', f'--user-data-dir={tmp}\\profile',
-                        '--no-pdf-header-footer', f'--print-to-pdf={printed}', source.as_uri()],
-                       check=True, capture_output=True)
-        for _ in range(100):
-            if printed.exists() and printed.stat().st_size:
-                break
-            time.sleep(0.1)
+        print_page(source, printed)
         pdf = pikepdf.open(io.BytesIO(printed.read_bytes()))
     templates = [(p.Contents.read_bytes(), p.Resources, p.MediaBox) for p in pdf.pages]
     del pdf.pages[:]
@@ -295,8 +318,8 @@ def make_special():
     pdf.save(out / 'layers.pdf')
 
 
-MAKERS = {'book': make_book, 'scans': make_scans, 'formats': make_formats, 'drawing': make_drawing, 'special': make_special,
-          'huge': make_huge}
+MAKERS = {'real': make_real, 'special': make_special, 'book': make_book, 'scans': make_scans, 'formats': make_formats,
+          'drawing': make_drawing, 'huge': make_huge}
 
 if __name__ == '__main__':
     OUT.mkdir(parents=True, exist_ok=True)

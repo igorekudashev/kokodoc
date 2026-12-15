@@ -11,10 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use koko_mupdf::{DocInfo, Document, Error, OutlineItem, PageText, Rect, SaveProgress};
+use koko_mupdf::{DocInfo, Document, Error, Matrix, OutlineItem, PageText, Point, Rect, SaveProgress};
 
 use crate::actor::Actor;
+use crate::drafts::{DraftEdit, PictureEdit};
 use crate::edits::{Edit, Insertion, NewFile};
+use crate::images::PictureSource;
+use crate::objects::{Draft, Grouping, PageObjects, TextEdit};
 use crate::pages::{FileId, PageId, PageKey, PageSource, PageTable};
 use crate::readers::Readers;
 use crate::render::Renderer;
@@ -39,6 +42,11 @@ pub enum Action {
     MovePages,
     RotatePages,
     InsertPages,
+    AddText,
+    EditText,
+    AddPicture,
+    ChangePicture,
+    DeletePicture,
     Save,
     SaveAs,
     Extract,
@@ -84,6 +92,8 @@ pub enum Notice {
     Extracted(PathBuf),
     /// New pages are in the document: the first one and their number.
     Inserted(PageId, usize),
+    /// The last picture of this page is new.
+    PictureAdded(PageId),
     /// File number `file` of an insertion is encrypted. Nothing was inserted; repeat it with the password.
     PasswordNeeded {
         insertion: Insertion,
@@ -113,6 +123,11 @@ enum Details {
     Ready(Arc<PageDetails>),
 }
 
+enum Objects {
+    Loading,
+    Ready(Arc<PageObjects>),
+}
+
 type Task = Box<dyn FnOnce(&Document, &PageTable) + Send>;
 type PageTask = Box<dyn FnOnce(Option<(&Document, usize)>, &dyn Fn(usize) -> Option<PageId>) + Send>;
 
@@ -123,6 +138,12 @@ pub(crate) enum Command {
     /// Read something from the main document.
     Read(Task),
     Edit(Edit),
+    /// The next version of something that is being changed, with its number.
+    Draft(DraftEdit, u64),
+    /// The change is complete; it is kept or taken back.
+    FinishDraft(bool),
+    /// Change a text in one step.
+    ChangeText(TextEdit),
     Undo,
     Redo,
     Save,
@@ -141,14 +162,17 @@ pub struct Shared {
     status: Mutex<Status>,
     notices: Mutex<Vec<Notice>>,
     details: Mutex<HashMap<PageKey, Details>>,
+    objects: Mutex<HashMap<(PageKey, Grouping), Objects>>,
+    pub(crate) draft: Mutex<Option<Arc<Draft>>>,
     /// Which pages of the document the pages of a file are: links are stored as numbers in their file.
     pub(crate) origins: Mutex<HashMap<FileId, Arc<Vec<PageId>>>>,
     pub(crate) text_index: Mutex<TextIndex>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
-/// Pages whose text is kept in memory.
+/// Pages whose text is kept in memory, and pages whose objects are.
 const MAX_DETAILS: usize = 64;
+const MAX_OBJECTS: usize = 16;
 /// Pages read by one task of the document thread, so that other commands can come in between.
 const CHUNK: usize = 8;
 
@@ -326,6 +350,8 @@ impl Session {
             }),
             notices: Mutex::default(),
             details: Mutex::default(),
+            objects: Mutex::default(),
+            draft: Mutex::default(),
             origins: Mutex::default(),
             text_index: Mutex::default(),
             wake,
@@ -390,6 +416,55 @@ impl Session {
         self.shared.send(Command::Edit(Edit::Files(insertion)));
     }
 
+    /// Draws a picture on a page, in the middle or at a place given in points from the upper left corner.
+    pub fn add_picture(&self, page: PageId, source: PictureSource, at: Option<Point>) {
+        self.change_picture(page, PictureEdit::Add { source, at });
+    }
+
+    /// Moves, scales or turns a picture: `matrix` maps the unit square (y up) to the page. Pictures are
+    /// counted as in [`Session::page_objects`] for this key.
+    pub fn place_picture(&self, page: PageId, key: PageKey, picture: usize, matrix: Matrix) {
+        self.change_picture(page, PictureEdit::Place { key, picture, matrix });
+    }
+
+    pub fn replace_picture(&self, page: PageId, key: PageKey, picture: usize, source: PictureSource) {
+        self.change_picture(page, PictureEdit::Replace { key, picture, source });
+    }
+
+    pub fn remove_picture(&self, page: PageId, key: PageKey, picture: usize) {
+        self.change_picture(page, PictureEdit::Remove { key, picture });
+    }
+
+    fn change_picture(&self, page: PageId, edit: PictureEdit) {
+        self.shared.send(Command::Edit(Edit::Picture(page, edit)));
+    }
+
+    /// Changes a text in one step.
+    pub fn change_text(&self, edit: TextEdit) {
+        self.shared.send(Command::ChangeText(edit));
+    }
+
+    /// Shows the next version of a text that is being edited; [`Session::draft`] tells when it is on the
+    /// page. All versions together become one step.
+    pub fn draft_text(&self, edit: TextEdit, number: u64) {
+        self.shared.send(Command::Draft(DraftEdit::Text(edit), number));
+    }
+
+    /// The same for a picture that is being dragged; see [`Session::place_picture`].
+    pub fn draft_picture(&self, page: PageId, key: PageKey, picture: usize, matrix: Matrix, number: u64) {
+        self.shared.send(Command::Draft(DraftEdit::Picture { page, key, picture, matrix }, number));
+    }
+
+    /// Ends what drafts have begun; `keep` makes the last version a step of the history.
+    pub fn finish_draft(&self, keep: bool) {
+        self.shared.send(Command::FinishDraft(keep));
+    }
+
+    /// State of what is being edited.
+    pub fn draft(&self) -> Option<Arc<Draft>> {
+        self.shared.draft.lock().unwrap().clone()
+    }
+
     pub fn undo(&self) {
         self.shared.send(Command::Undo);
     }
@@ -420,6 +495,34 @@ impl Session {
         if let Some(busy) = self.status().busy {
             busy.progress.cancel();
         }
+    }
+
+    /// Pictures and texts of a page that can be edited; `None` while they are being loaded.
+    pub fn page_objects(&self, page: PageKey, grouping: Grouping) -> Option<Arc<PageObjects>> {
+        let mut objects = self.shared.objects.lock().unwrap();
+        match objects.get(&(page, grouping)) {
+            Some(Objects::Ready(o)) => return Some(o.clone()),
+            Some(Objects::Loading) => return None,
+            None => {}
+        }
+        if objects.len() >= MAX_OBJECTS {
+            objects.retain(|_, o| matches!(o, Objects::Loading));
+        }
+        objects.insert((page, grouping), Objects::Loading);
+        drop(objects);
+        let shared = self.shared.clone();
+        let task: PageTask = Box::new(move |found, _| {
+            let read = found.map(|(doc, index)| PageObjects::read(doc, index, grouping).unwrap_or_default());
+            let mut all = shared.objects.lock().unwrap();
+            match read {
+                Some(read) => all.insert((page, grouping), Objects::Ready(Arc::new(read))),
+                None => all.remove(&(page, grouping)),
+            };
+            drop(all);
+            (shared.wake)();
+        });
+        self.shared.read_page(page, task);
+        None
     }
 
     /// Text and links of a page; `None` while they are being loaded.

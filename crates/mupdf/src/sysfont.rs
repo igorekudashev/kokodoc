@@ -40,10 +40,16 @@ pub struct SystemFonts {
     by_family: HashMap<String, Vec<usize>>,
 }
 
-/// The index of installed fonts.
+static FONTS: OnceLock<SystemFonts> = OnceLock::new();
+
+/// The index of installed fonts. The first call reads all font files, which takes a moment.
 pub fn system_fonts() -> &'static SystemFonts {
-    static FONTS: OnceLock<SystemFonts> = OnceLock::new();
     FONTS.get_or_init(SystemFonts::scan)
+}
+
+/// The index if it has been read already; for threads that must not wait.
+pub fn system_fonts_if_ready() -> Option<&'static SystemFonts> {
+    FONTS.get()
 }
 
 /// Lower-case letters and digits only: "Times New Roman" and "TimesNewRoman" become equal.

@@ -24,4 +24,8 @@ pub enum UiCommand {
     ExtractPages,
     /// Puts the chosen pages in front of another one or at the end.
     MovePages(Option<PageId>),
+    /// Turns the editing mode on or off.
+    Edit,
+    AddPicture,
+    ReplacePicture,
 }

@@ -11,11 +11,12 @@ use koko_engine::pdf::{Point, Quad};
 use koko_engine::render::{Renderer, TileId};
 use koko_engine::session::{Session, Status};
 
+use crate::edit::EditMode;
 use crate::layout::{Column, GAP};
 use crate::scroll::{Axis, BAR};
 use crate::selection::{self, Caret, Selection};
 use crate::theme;
-use crate::tiles::TileCache;
+use crate::tiles::{Spot, TileCache};
 
 /// Screen units per point at 100 %.
 pub const FULL_SIZE: f32 = 96.0 / 72.0;
@@ -51,6 +52,7 @@ pub struct PageView {
     column: Column,
     revision: u64,
     area: Rect,
+    pixels_per_point: f32,
     /// Zoom used for sharp pictures, and since when the current zoom is in force.
     sharp_zoom: f32,
     zoom_since: f64,
@@ -70,6 +72,7 @@ impl Default for PageView {
             column: Column::default(),
             revision: u64::MAX,
             area: Rect::NOTHING,
+            pixels_per_point: 1.0,
             sharp_zoom: 0.0,
             zoom_since: 0.0,
             selection: None,
@@ -92,6 +95,28 @@ impl PageView {
     pub fn set_mode(&mut self, mode: ZoomMode) {
         self.mode = mode;
         self.apply_zoom_mode();
+    }
+
+    /// Screen units per point.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Pages that are on screen in this frame.
+    pub fn drawn_pages(&self) -> std::ops::Range<usize> {
+        self.column.visible(self.y.offset, self.y.offset + f64::from(self.area.height().max(0.0)), self.zoom)
+    }
+
+    /// Page and position on it under files that are dropped onto the view.
+    pub fn locate_drop(&self, at: Pos2) -> Option<(usize, Point)> {
+        self.locate(at).filter(|(page, _)| self.area.contains(at) && self.page_rect(*page).contains(at))
+    }
+
+    /// The page in the middle of the view and the middle of its visible part: where new things appear.
+    pub fn center(&self) -> Option<(usize, Point)> {
+        let (page, _) = self.locate(self.area.center())?;
+        let part = self.page_rect(page).intersect(self.area);
+        self.locate(part.center()).filter(|(p, _)| *p == page)
     }
 
     pub fn percent(&self) -> f32 {
@@ -174,23 +199,23 @@ impl PageView {
     }
 
     /// Page rectangle on screen, aligned to physical pixels so that pictures stay sharp.
-    pub fn page_rect(&self, ui: &Ui, page: usize) -> Rect {
+    pub fn page_rect(&self, page: usize) -> Rect {
         let entry = &self.pages.entries[page];
         let left = self.area.left() + self.page_left(entry.width);
         let top = f64::from(self.area.top()) + self.column.top(page, self.zoom) - self.y.offset;
-        let ppp = ui.ctx().pixels_per_point();
-        let align = |v: f64| ((v * f64::from(ppp)).round() / f64::from(ppp)) as f32;
+        let ppp = f64::from(self.pixels_per_point);
+        let align = |v: f64| ((v * ppp).round() / ppp) as f32;
         Rect::from_min_size(pos2(align(f64::from(left)), align(top)), vec2(entry.width, entry.height) * self.zoom)
     }
 
     /// Page and position on it (in points) for a place on screen.
-    pub fn locate(&self, ui: &Ui, at: Pos2) -> Option<(usize, Point)> {
+    pub fn locate(&self, at: Pos2) -> Option<(usize, Point)> {
         if self.column.is_empty() {
             return None;
         }
         let y = self.y.offset + f64::from(at.y - self.area.top());
         let page = self.column.page_at(y, self.zoom);
-        let local = (at - self.page_rect(ui, page).min) / self.zoom;
+        let local = (at - self.page_rect(page).min) / self.zoom;
         Some((page, Point::new(local.x, local.y)))
     }
 
@@ -203,14 +228,18 @@ impl PageView {
         let local = anchor - self.area.min;
         let y = self.y.offset + f64::from(local.y);
         let page = self.column.page_at(y, self.zoom);
-        let width = self.pages.entries[page].width;
-        let down = (y - self.column.top(page, self.zoom)) / f64::from(self.zoom);
-        let right = f64::from(local.x - self.page_left(width)) / f64::from(self.zoom);
+        let (width, height) = (self.pages.entries[page].width, f64::from(self.pages.entries[page].height));
+        let (old, new) = (f64::from(self.zoom), f64::from(zoom));
+        // Pages grow, the gaps between them do not.
+        let down = y - self.column.top(page, self.zoom);
+        let on_page = down.clamp(0.0, height * old);
+        let down = on_page / old * new + (down - on_page);
+        let right = f64::from(local.x - self.page_left(width)) / old;
         self.zoom = zoom;
-        self.y.jump(self.column.top(page, zoom) + down * f64::from(zoom) - f64::from(local.y));
+        self.y.jump(self.column.top(page, zoom) + down - f64::from(local.y));
         self.x.jump(0.0);
         let left = f64::from(self.page_left(width));
-        self.x.jump((left + right * f64::from(zoom) - f64::from(local.x)).max(0.0));
+        self.x.jump((left + right * new - f64::from(local.x)).max(0.0));
         self.clamp();
     }
 
@@ -291,11 +320,17 @@ impl PageView {
         renderer: &Renderer,
         cache: &mut TileCache,
         highlights: &dyn Fn(usize, PageKey) -> Vec<(Quad, Color32)>,
+        mut edit: Option<&mut EditMode>,
         actions: &mut Vec<ViewAction>,
     ) -> Vec<TileId> {
         let area = ui.available_rect_before_wrap();
         let resized = area.size() != self.area.size();
+        // A bar that appears above the pages covers them instead of pushing them down.
+        if self.area.is_positive() && self.y.offset > 0.0 {
+            self.y.shift(f64::from(area.top() - self.area.top()));
+        }
         self.area = area;
+        self.pixels_per_point = ui.ctx().pixels_per_point();
         let first_time = self.column.is_empty();
         self.update_pages(status);
         if self.column.is_empty() {
@@ -308,6 +343,10 @@ impl PageView {
         let response = ui.allocate_rect(area, Sense::click_and_drag());
         if response.contains_pointer() && ui.input(|i| i.pointer.any_pressed()) {
             actions.push(ViewAction::Pressed);
+        }
+        if let Some(edit) = &mut edit {
+            self.selection = None;
+            edit.keyboard(ui, session);
         }
         self.keyboard(ui);
         self.wheel(ui, &response);
@@ -337,17 +376,17 @@ impl PageView {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
             }
         }
-        let scale = self.sharp_zoom * ui.ctx().pixels_per_point();
+        let scale = self.sharp_zoom * self.pixels_per_point;
 
         let mut wanted = Vec::new();
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
         for page in visible.clone() {
             let entry = self.pages.entries[page];
-            let rect = self.page_rect(ui, page);
+            let rect = self.page_rect(page);
             painter.rect_filled(rect, 0.0, Color32::WHITE);
-            cache.paint(&painter.with_clip_rect(rect.intersect(area)), &entry, rect, scale);
+            cache.paint(&painter.with_clip_rect(rect.intersect(area)), &entry, rect, scale, Spot::Main);
             painter.rect_stroke(rect, 0.0, border, StrokeKind::Outside);
-            if !cache.has_page(entry.key) {
+            if !cache.has_page(&entry) {
                 self.placeholder(&painter, renderer, page, entry.key, rect);
             }
             let part = rect.intersect(area);
@@ -356,11 +395,15 @@ impl PageView {
             let needed = cache.needed(session.id(), renderer, &entry, scale, part);
             if needed.iter().all(|(_, missing)| !missing) && self.sharp_zoom == self.zoom {
                 cache.drop_outdated(entry.key, scale);
+                cache.is_complete(&entry, Spot::Main);
             }
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
-        self.decorate(ui, &painter, session, visible.clone(), highlights);
-        self.pointer(ui, &response, session, actions);
+        self.decorate(&painter, session, visible.clone(), highlights);
+        match edit {
+            Some(edit) => edit.show(ui, &painter, &response, self, session, status),
+            None => self.pointer(ui, &response, session, actions),
+        }
 
         let label = self.y.is_dragged().then(|| format!("{} / {}", self.current_page() + 1, self.column.len()));
         let id = response.id;
@@ -375,7 +418,7 @@ impl PageView {
         for page in order.concat() {
             let entry = self.pages.entries[page];
             let edge = if page >= visible.end { 0.0 } else { (entry.height * scale - area.height()).max(0.0) };
-            let size = area.size() * ui.ctx().pixels_per_point();
+            let size = area.size() * self.pixels_per_point;
             let left = ((entry.width * scale - size.x) / 2.0).max(0.0);
             let part = Rect::from_min_size(pos2(left, edge), size);
             let needed = cache.needed(session.id(), renderer, &entry, scale, part);
@@ -424,7 +467,6 @@ impl PageView {
     /// Search results and the selection.
     fn decorate(
         &self,
-        ui: &Ui,
         painter: &egui::Painter,
         session: &Session,
         visible: std::ops::Range<usize>,
@@ -432,7 +474,7 @@ impl PageView {
     ) {
         for page in visible {
             let key = self.pages.entries[page].key;
-            let rect = self.page_rect(ui, page);
+            let rect = self.page_rect(page);
             for (quad, color) in highlights(page, key) {
                 painter.add(quad_shape(rect, self.zoom, &quad, color));
             }
@@ -510,7 +552,7 @@ impl PageView {
     /// Text selection and links.
     fn pointer(&mut self, ui: &Ui, response: &Response, session: &Session, actions: &mut Vec<ViewAction>) {
         let Some(at) = response.interact_pointer_pos().or(response.hover_pos()) else { return };
-        let Some((page, point)) = self.locate(ui, at) else { return };
+        let Some((page, point)) = self.locate(at) else { return };
         let Some(details) = session.page_details(self.pages.entries[page].key) else { return };
         let text = &details.text;
 

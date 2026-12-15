@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use koko_mupdf::{Document, Error, Obj, Result};
 
+use crate::drafts::PictureEdit;
 use crate::images;
 use crate::pages::{PageEntry, PageId, PageKey};
 use crate::readers::{Contents, Source};
@@ -31,6 +32,7 @@ pub(crate) enum Edit {
     Rotate { pages: Vec<PageId>, quarters: i32 },
     Blank { before: Option<PageId> },
     Files(Insertion),
+    Picture(PageId, PictureEdit),
 }
 
 impl Edit {
@@ -40,6 +42,7 @@ impl Edit {
             Self::Move { .. } => Action::MovePages,
             Self::Rotate { .. } => Action::RotatePages,
             Self::Blank { .. } | Self::Files(_) => Action::InsertPages,
+            Self::Picture(_, edit) => edit.action(),
         }
     }
 }

@@ -19,6 +19,11 @@ pub fn step(action: Action) -> &'static str {
         Action::MovePages => "перемещение страниц",
         Action::RotatePages => "поворот страниц",
         Action::InsertPages => "вставка страниц",
+        Action::AddText => "новый текст",
+        Action::EditText => "правка текста",
+        Action::AddPicture => "новая картинка",
+        Action::ChangePicture => "изменение картинки",
+        Action::DeletePicture => "удаление картинки",
         Action::Save | Action::SaveAs | Action::Extract => "запись файла",
     }
 }
@@ -38,6 +43,10 @@ pub fn failure(action: Action) -> &'static str {
         Action::MovePages => "Страницы не перемещены",
         Action::RotatePages => "Страницы не повёрнуты",
         Action::InsertPages => "Страницы не вставлены",
+        Action::AddText | Action::EditText => "Текст не изменён",
+        Action::AddPicture => "Картинка не добавлена",
+        Action::ChangePicture => "Картинка не изменена",
+        Action::DeletePicture => "Картинка не удалена",
         Action::Save | Action::SaveAs => "Документ не сохранён",
         Action::Extract => "Страницы не извлечены",
     }
@@ -71,6 +80,8 @@ pub fn explain(reason: &str) -> String {
         ("too damaged to be changed", "Файл повреждён слишком сильно, чтобы его править."),
         ("out of memory", "Не хватает памяти."),
         ("unknown image file format", "Это не PDF и не картинка известного вида."),
+        ("the picture is damaged", "Картинка повреждена."),
+        ("degenerate transform", "Страница устроена так, что её нельзя править."),
         ("cannot recognize", "Это не PDF или файл сильно повреждён."),
         ("no objects found", "Это не PDF или файл сильно повреждён."),
         ("cannot find", "Файл повреждён: в нём не хватает важных частей."),

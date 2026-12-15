@@ -3,12 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, Key, RichText, TextEdit, Ui};
-use koko_engine::pages::{PageKey, PageTable};
-use koko_engine::pdf::Quad;
+use eframe::egui::{self, Color32, Key, RichText, Ui};
+use koko_engine::pages::{PageId, PageKey, PageTable};
+use koko_engine::pdf::{Point, Quad};
 use koko_engine::search::{Place, Query, Search};
 use koko_engine::session::{Session, Status};
 
+use crate::edit::EditMode;
 use crate::sidebar::{Contents, Panel, Thumbnails};
 use crate::theme::{self, icon};
 use crate::view::PageView;
@@ -33,6 +34,7 @@ pub struct Tab {
     pub thumbnails: Thumbnails,
     pub contents: Contents,
     pub finder: Finder,
+    pub edit: EditMode,
     pub panel: Option<Panel>,
     pub password: String,
     pub page_field: Option<String>,
@@ -47,6 +49,8 @@ pub struct Tab {
     /// Name proposed for a new document.
     pub suggested_name: String,
     seen: Arc<PageTable>,
+    /// Pages have changed since the last search.
+    search_again: bool,
 }
 
 impl Tab {
@@ -57,6 +61,7 @@ impl Tab {
             thumbnails: Thumbnails::default(),
             contents: Contents::default(),
             finder: Finder::default(),
+            edit: EditMode::default(),
             panel,
             password: String::new(),
             page_field: None,
@@ -66,6 +71,7 @@ impl Tab {
             welcomed: false,
             suggested_name: "Новый документ".into(),
             seen: Arc::default(),
+            search_again: false,
         }
     }
 
@@ -79,6 +85,13 @@ impl Tab {
         if status.modified { format!("{name} •") } else { name }
     }
 
+    /// Where new pictures appear: the middle of what can be seen.
+    pub fn middle(&self, status: &Status) -> (PageId, Option<Point>) {
+        let center = self.view.center();
+        let page = center.map_or(self.view.current_page(), |(page, _)| page);
+        (status.pages.entries[page.min(status.pages.len() - 1)].id, center.map(|(_, at)| at))
+    }
+
     /// Name that a dialog for writing a file starts with.
     pub fn suggestion(&self, status: &Status, suffix: &str) -> PathBuf {
         let path = status.path.clone().unwrap_or_else(|| PathBuf::from(&self.suggested_name));
@@ -88,6 +101,11 @@ impl Tab {
 
     /// Adapts selection, search and scroll position when the list of pages has changed.
     pub fn follow_changes(&mut self, status: &Status) {
+        // Not after every letter that is typed.
+        if self.search_again && !self.edit.is_typing() {
+            self.search_again = false;
+            self.repeat_search();
+        }
         if Arc::ptr_eq(&self.seen, &status.pages) {
             return;
         }
@@ -104,20 +122,21 @@ impl Tab {
         if std::mem::take(&mut self.reveal_change) && !self.view.visible_pages().contains(&changed) {
             self.view.go_to(changed.min(self.seen.len().saturating_sub(1)), 0.0);
         }
-        self.repeat_search(&old);
-    }
-
-    /// Searches the changed document for the same text, without jumping anywhere.
-    fn repeat_search(&mut self, old: &PageTable) {
-        let finder = &mut self.finder;
-        let Some(search) = finder.search.take() else { return };
-        search.stop();
         let moved = |place: Place| {
             let page = self.seen.index_of_id(old.entries.get(place.page)?.id)?;
             Some(Place { page, ..place })
         };
-        finder.current = finder.current.and_then(moved);
-        finder.search = Some(self.session.search(search.query.clone(), self.view.current_page()));
+        self.finder.current = self.finder.current.and_then(moved);
+        self.search_again = true;
+    }
+
+    /// Searches the changed document for the same text, without jumping anywhere.
+    fn repeat_search(&mut self) {
+        if let Some(search) = &self.finder.search {
+            search.stop();
+            let query = search.query.clone();
+            self.finder.search = Some(self.session.search(query, self.view.current_page()));
+        }
     }
 }
 
@@ -150,12 +169,12 @@ impl Tab {
             let position = finder.position().map_or_else(|| "–".to_owned(), |p| (p + 1).to_string());
             ui.label(RichText::new(format!("{position} / {count}")).color(theme::weak(ui)));
         }
-        let field = ui.add(
-            TextEdit::singleline(&mut finder.text)
-                .id(egui::Id::unique("search"))
-                .hint_text("Найти (Ctrl+F)")
-                .desired_width(if wide { 190.0 } else { 110.0 }),
-        );
+        let field =
+            ui.add(
+                theme::field(&mut finder.text, "Найти (Ctrl+F)")
+                    .id(egui::Id::unique("search"))
+                    .desired_width(if wide { 190.0 } else { 110.0 }),
+            );
         if focus {
             field.request_focus();
             select_all_text(ui, &field, finder.text.chars().count());

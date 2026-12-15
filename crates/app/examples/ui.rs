@@ -15,6 +15,8 @@
 //! key Ctrl+F                  names as in egui::Key
 //! hold Ctrl+Shift             keys held during the following mouse actions; `hold none`
 //! type привет
+//! paste "one\ntwo"            like Ctrl+V; `\n` is a line break
+//! paste picture 300 200       a half-transparent picture of this size comes from the clipboard
 //! steps 5                     let some frames pass
 //! page 5000                   go to a page and wait until it is drawn
 //! browse 1 100 1              go through pages: from, to, step
@@ -140,8 +142,6 @@ fn main() {
                 for page in (from..=to).step_by(step) {
                     harness.state_mut().go_to_page(page);
                     slowest = slowest.max(settle(&mut harness));
-                    // The harness hands textures to the graphics card only when it renders.
-                    harness.render().expect("cannot render");
                 }
                 let count = (to - from) / step + 1;
                 println!(
@@ -218,6 +218,21 @@ fn main() {
             ["hold", keys] => held = shortcut(&format!("{keys}+A")).0,
             ["type", ..] => {
                 harness.event(Event::Text(line["type".len()..].trim_start().to_owned()));
+                harness.run_steps(2);
+            }
+            ["paste", "picture", w, h] => {
+                let size: [usize; 2] = [w.parse().unwrap(), h.parse().unwrap()];
+                let pixel = |i: usize| {
+                    let (x, y) = (i % size[0] * 255 / size[0], i / size[0] * 255 / size[1]);
+                    [x as u8, 160, y as u8, if x > 127 { 128 } else { 255 }]
+                };
+                let rgba: Vec<u8> = (0..size[0] * size[1]).flat_map(pixel).collect();
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                harness.event(Event::PasteImage(std::sync::Arc::new(image)));
+                harness.run_steps(2);
+            }
+            ["paste", text] => {
+                harness.event(Event::Paste(text.replace("\\n", "\n")));
                 harness.run_steps(2);
             }
             _ => panic!("unknown command: {line}"),
@@ -351,6 +366,9 @@ fn settle(harness: &mut Harness<App>) -> Duration {
             quiet += 1;
             // Zoom changes are drawn after a pause, so a single quiet frame proves nothing.
             if quiet > 10 {
+                // The harness hands pictures to the graphics card only when it renders; until then they pile up,
+                // and each one takes longer than in a real window.
+                harness.render().expect("cannot render");
                 return finished - start;
             }
         } else {

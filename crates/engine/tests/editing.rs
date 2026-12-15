@@ -2,119 +2,14 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::Arc;
 
-use common::{book, temp};
-use koko_engine::pages::{PageId, PageKey};
+use common::{Opened, book, on_disk, temp};
 use koko_engine::pdf::{Document, Encryption, SaveOptions};
-use koko_engine::render::{Renderer, TileId};
+use koko_engine::render::Renderer;
 use koko_engine::search::Query;
-use koko_engine::session::{Action, Notice, Phase, Session, Status};
-
-struct Opened {
-    session: Session,
-    renderer: Renderer,
-}
-
-impl Opened {
-    fn file(path: &Path) -> Self {
-        let renderer = Renderer::new(|| {});
-        let opened = Self { session: Session::open(path, &renderer, Arc::new(|| {})), renderer };
-        opened.wait("opening", |s| s.phase == Phase::Ready && s.pages.entries.iter().all(|e| e.measured));
-        opened
-    }
-
-    fn new(files: Vec<PathBuf>) -> Self {
-        let renderer = Renderer::new(|| {});
-        Self { session: Session::create(files, &renderer, Arc::new(|| {})), renderer }
-    }
-
-    fn wait(&self, what: &str, ready: impl Fn(&Status) -> bool) -> Status {
-        let start = Instant::now();
-        loop {
-            let status = self.session.status();
-            if ready(&status) {
-                return status;
-            }
-            let notices = self.session.take_notices();
-            assert!(start.elapsed() < Duration::from_secs(20), "waiting too long for {what}: {notices:?}");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    /// Waits until all commands sent so far have been carried out; returns the notices.
-    fn settle(&self) -> Vec<Notice> {
-        let (send, receive) = std::sync::mpsc::channel();
-        let last = self.session.status().pages.len().saturating_sub(1);
-        // Reading goes through the same queue as the commands.
-        self.session.collect_text((last, 0), (last, 0), move |_| {
-            let _ = send.send(());
-        });
-        let _ = receive.recv_timeout(Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(30));
-        self.wait("writing", |s| s.busy.is_none());
-        self.session.take_notices()
-    }
-
-    fn ids(&self) -> Vec<PageId> {
-        self.session.status().pages.entries.iter().map(|e| e.id).collect()
-    }
-
-    fn keys(&self) -> Vec<PageKey> {
-        self.session.status().pages.entries.iter().map(|e| e.key).collect()
-    }
-
-    /// First line of every page, read the way the program reads them, with the rotation.
-    fn texts(&self) -> Vec<String> {
-        let status = self.session.status();
-        let found = Arc::new(Mutex::new(vec![String::new(); status.pages.len()]));
-        let (send, receive) = std::sync::mpsc::channel();
-        let collect = found.clone();
-        self.session.for_pages(
-            0..status.pages.len(),
-            move |doc, index, page| collect.lock().unwrap()[page] = first_line(doc, index),
-            move || {
-                let _ = send.send(());
-            },
-        );
-        receive.recv_timeout(Duration::from_secs(20)).expect("reading pages");
-        found.lock().unwrap().clone()
-    }
-
-    fn draw(&self, page: usize) -> Vec<u8> {
-        let entry = self.session.status().pages.entries[page];
-        let id = TileId::new(entry.key, 0.25, 0, 0, entry.width as u32 / 4, entry.height as u32 / 4);
-        self.renderer.set_wanted(self.session.shared(), vec![id]);
-        let start = Instant::now();
-        loop {
-            if let Some(tile) = self.renderer.take_results().into_iter().find(|t| t.id == id) {
-                return tile.rgba;
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", self.renderer.failure(entry.key));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
-}
-
-fn first_line(doc: &Document, index: usize) -> String {
-    let text = doc.page_text(index, None).unwrap();
-    let count = text.lines.first().map_or(0, |l| l.count);
-    let line: String = text.chars[..count].iter().map(|c| c.c).collect();
-    match doc.page_info(index).unwrap().rotate {
-        0 => line,
-        angle => format!("{line}@{angle}"),
-    }
-}
-
-/// The same for a file on disk.
-fn on_disk(path: &Path, password: Option<&str>) -> Vec<String> {
-    let doc = Document::open(path).unwrap();
-    assert!(password.is_none_or(|p| doc.authenticate(p).unwrap()));
-    assert!(!doc.info().unwrap().was_repaired, "the file is damaged");
-    (0..doc.page_count().unwrap()).map(|i| first_line(&doc, i)).collect()
-}
+use koko_engine::session::{Action, Notice, Phase, Session};
 
 fn pages(numbers: &[usize]) -> Vec<String> {
     numbers.iter().map(|n| format!("Page {n}")).collect()

@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod edit;
 pub mod files;
 pub mod layout;
 pub mod messages;
@@ -14,6 +15,7 @@ pub mod sidebar;
 pub mod tab;
 pub mod theme;
 pub mod tiles;
+pub mod typing;
 pub mod view;
 
 pub use app::App;

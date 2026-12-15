@@ -1,6 +1,6 @@
 //! Small windows that ask the user something. One at a time; the document behind them is not available.
 
-use eframe::egui::{self, Button, Context, Key, Label, RichText, TextEdit, Ui, vec2};
+use eframe::egui::{self, Button, Context, Key, Label, RichText, Ui, vec2};
 use koko_engine::edits::Insertion;
 
 use crate::theme::{self, ACCENT};
@@ -83,8 +83,7 @@ impl Question {
                     title(ui, "Файл защищён паролем");
                     let path = &insertion.files[*file].path;
                     note(ui, &path.file_name().unwrap_or_default().to_string_lossy());
-                    let field =
-                        ui.add(TextEdit::singleline(text).password(true).hint_text("Пароль").desired_width(260.0));
+                    let field = ui.add(theme::field(text, "Пароль").password(true).desired_width(260.0));
                     let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if ui.memory(|m| m.focused().is_none()) {
                         field.request_focus();

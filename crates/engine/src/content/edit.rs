@@ -55,8 +55,8 @@ pub struct TextChange {
     /// Glyphs to remove: indices into [`PageModel::glyphs`].
     pub remove: Vec<usize>,
     pub runs: Vec<Run>,
-    /// Show operation in front of which the new text is drawn.
-    pub at: usize,
+    /// Show operation in front of which the new text is drawn; `None`: above everything else.
+    pub at: Option<usize>,
     /// Area the new text needs, in page space.
     pub bounds: Rect,
 }
@@ -85,7 +85,7 @@ fn number(out: &mut Vec<u8>, v: f32, digits: usize) {
 
 /// Writes a matrix so that it reads back exactly: following text depends on it, and even tiny errors
 /// change the antialiasing of glyphs.
-fn matrix(out: &mut Vec<u8>, m: &Matrix) {
+pub(super) fn matrix(out: &mut Vec<u8>, m: &Matrix) {
     for v in [m.a, m.b, m.c, m.d, m.e, m.f] {
         let v = if v.abs() < 1e-7 { 0.0 } else { v };
         let _ = write!(out, "{v} ");
@@ -289,25 +289,32 @@ impl Editor {
         }
 
         let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
-        let anchor = page.shows.get(change.at).filter(|_| !change.runs.is_empty());
+        let has_text = !change.runs.is_empty();
+        let anchor = change.at.filter(|_| has_text).map(|at| &page.shows[at]);
         // Text that leaves the clipping area of its block moves out of the block.
         let inline = anchor.is_some_and(|a| {
             !a.state.font_name.is_empty()
                 && contains(&a.state.clip, &change.bounds)
                 && a.state.size * a.state.horizontal_scale != 0.0
         });
-        if inline {
-            removed.entry(change.at).or_default();
-        } else if let Some(anchor) = anchor {
-            let (position, ctm) = unclipped_place(page, anchor, &change.bounds);
-            let mut out = b"\nq BT ".to_vec();
-            let to_user = ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
-            let mut writer = RunWriter::new(&mut out, to_user, None);
+        let write_runs = |out: &mut Vec<u8>, to_user: &Matrix| {
+            out.extend_from_slice(b"BT ");
+            let mut writer = RunWriter::new(out, *to_user, None);
             for run in &change.runs {
                 writer.run(run, &font_name(&run.font));
             }
-            out.extend_from_slice(b"ET Q\n");
+            out.extend_from_slice(b"ET ");
+        };
+        if let Some(at) = change.at.filter(|_| inline) {
+            removed.entry(at).or_default();
+        } else if let Some((position, ctm)) = anchor.and_then(|a| outside(page, a.block, &change.bounds)) {
+            let to_user = ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
+            let mut out = b"\nq ".to_vec();
+            write_runs(&mut out, &to_user);
+            out.extend_from_slice(b"Q\n");
             edits.push((position..position, out));
+        } else if has_text {
+            edits.extend(append_edits(page, scope, write_runs)?);
         }
 
         for (&index, glyphs) in &removed {
@@ -326,7 +333,7 @@ impl Editor {
             let rest = remaining_items(page, show, glyphs);
             let has_text = rest.iter().any(|i| matches!(i, ShowItem::Text(t) if !t.is_empty()));
             let needs_position = has_text || show.end_is_used;
-            if inline && index == change.at {
+            if inline && Some(index) == change.at {
                 let state = &show.state;
                 let to_user = state.ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
                 let mut writer = RunWriter::new(&mut out, to_user, Some(state));
@@ -440,7 +447,7 @@ impl Editor {
     }
 }
 
-fn contains(outer: &Rect, inner: &Rect) -> bool {
+pub(super) fn contains(outer: &Rect, inner: &Rect) -> bool {
     let tolerance = 0.5;
     inner.x0 >= outer.x0 - tolerance
         && inner.y0 >= outer.y0 - tolerance
@@ -448,27 +455,46 @@ fn contains(outer: &Rect, inner: &Rect) -> bool {
         && inner.y1 <= outer.y1 + tolerance
 }
 
-/// The nearest place after the anchor where `bounds` is not clipped: offset and transform valid there.
-fn unclipped_place(page: &PageModel, anchor: &Show, bounds: &Rect) -> (usize, Matrix) {
-    let mut block = anchor.block;
-    let mut place = None;
+/// The nearest place after a block where `bounds` is not clipped: offset and transform valid there. `None`
+/// if there is no such place, or no block at all.
+pub(super) fn outside(page: &PageModel, mut block: Option<usize>, bounds: &Rect) -> Option<(usize, Matrix)> {
     while let Some(b) = block.map(|b| &page.blocks[b]) {
-        place = Some((b.range.end, b.ctm));
         if contains(&b.clip, bounds) {
-            break;
+            return Some((b.range.end, b.ctm));
         }
         block = b.parent;
     }
-    // Without an enclosing block the text goes to the end of the stream.
-    place.unwrap_or_else(|| (end_of_content(page, anchor.scope), page.scope_starts[anchor.scope].0))
+    None
 }
 
-/// Offset where new content can be added to a scope.
-pub fn end_of_content(page: &PageModel, scope: usize) -> usize {
-    match &page.scopes[scope].kind {
-        ScopeKind::Page { parts } => parts.last().map_or(0, |p| p.range.end),
-        ScopeKind::Form { .. } => page.scopes[scope].data.len(),
+/// Adds operations after everything else in a scope. `write` gets the transform from page space to the
+/// coordinates in force there. If the existing operations leave a changed state behind, they are enclosed
+/// in `q … Q`.
+pub(super) fn append_edits(
+    page: &PageModel,
+    scope: usize,
+    write: impl FnOnce(&mut Vec<u8>, &Matrix),
+) -> Result<Vec<(Range<usize>, Vec<u8>)>> {
+    let (first, last) = match &page.scopes[scope].kind {
+        ScopeKind::Page { parts } => {
+            (parts.first().map_or(0, |p| p.range.start), parts.last().map_or(0, |p| p.range.end))
+        }
+        ScopeKind::Form { .. } => (0, page.scopes[scope].data.len()),
+    };
+    let (ctm, clip) = page.scope_starts[scope];
+    let end = page.scope_ends[scope];
+    let to_user = ctm.invert().ok_or_else(|| Error::new("the page uses a degenerate transform"))?;
+    let mut edits = Vec::new();
+    let mut out = b"\n".to_vec();
+    if end != (ScopeEnd { ctm, clip, open: 0 }) {
+        edits.push((first..first, b"q".to_vec()));
+        out.extend(b"Q ".repeat(end.open + 1));
     }
+    out.extend_from_slice(b"q ");
+    write(&mut out, &to_user);
+    out.extend_from_slice(b"Q\n");
+    edits.push((last..last, out));
+    Ok(edits)
 }
 
 /// Distance between the line start and the first glyph of a show operation, in text space.
@@ -541,7 +567,7 @@ pub(super) fn scope_resources<'d>(doc: &'d Document, page: &PageModel, scope: us
 }
 
 /// Resources of a scope for adding entries; created when the page has none.
-fn scope_resources_for_writing<'d>(doc: &'d Document, page: &PageModel, scope: usize) -> Result<Obj<'d>> {
+pub(super) fn scope_resources_for_writing<'d>(doc: &'d Document, page: &PageModel, scope: usize) -> Result<Obj<'d>> {
     if let Ok(resources) = scope_resources(doc, page, scope)
         && resources.is_dict()
     {

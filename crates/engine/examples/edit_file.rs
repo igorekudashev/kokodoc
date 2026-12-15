@@ -1,5 +1,5 @@
-//! Edits a line in a copy of a file and saves it: `edit_file SOURCE TARGET PAGE LINE OLD NEW`.
-use koko_engine::content::{Align, Editor, diff_line, find_lines, read_page, replace_line};
+//! Edits a paragraph in a copy of a file and saves it: `edit_file SOURCE TARGET PAGE CONTAINS OLD NEW`.
+use koko_engine::content::{Editor, find_blocks, find_lines, layout, read_page};
 use koko_mupdf::Document;
 
 fn main() {
@@ -10,12 +10,12 @@ fn main() {
     doc.enable_journal().unwrap();
     let page = args[3].parse::<usize>().unwrap() - 1;
     let model = read_page(&doc, page).unwrap();
-    let lines = find_lines(&model);
-    let line = lines.iter().find(|l| l.text().contains(&args[4])).expect("line not found");
+    let blocks = find_blocks(&model, &find_lines(&model));
+    let block = blocks.iter().find(|b| b.text().contains(&args[4])).expect("text not found");
     let mut editor = Editor::default();
-    let chars = diff_line(line, &line.text().replace(&args[5], &args[6]));
-    let change = replace_line(&doc, &model, line, &chars, Align::Left, &mut editor.fonts).unwrap();
-    doc.operation("edit", |d| editor.apply(d, page, &model, &change.change)).unwrap();
+    let chars = block.diff(&block.text().replace(&args[5], &args[6]));
+    let result = layout(&doc, &model, block, &chars, &block.frame(), &mut editor.fonts).unwrap();
+    doc.operation("edit", |d| editor.apply(d, page, &model, &result.change)).unwrap();
     let added = doc.save_changes(target, None).unwrap();
-    println!("{}: added {added} bytes, substitutes {:?}", target.display(), change.substitutes);
+    println!("{}: added {added} bytes, substitutes {:?}", target.display(), result.substitutes);
 }

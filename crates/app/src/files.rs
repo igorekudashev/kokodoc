@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Context, Pos2, pos2};
-use koko_engine::pages::PageId;
+use koko_engine::pages::{PageId, PageKey};
+use koko_engine::pdf::Point;
 
 /// What a file dialog is for. `tab` is the number of the document's session.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +24,14 @@ pub enum Purpose {
     },
     SaveAs {
         tab: u64,
+    },
+    /// A picture for a page, in place of another one if its number is given.
+    Picture {
+        tab: u64,
+        page: PageId,
+        /// Its middle, in points from the upper left corner of the page.
+        at: Option<Point>,
+        replace: Option<(PageKey, usize)>,
     },
     Extract {
         tab: u64,
@@ -44,8 +53,9 @@ pub struct Dialogs {
 }
 
 /// Formats that can be inserted as pages, besides PDF.
-pub const PICTURES: &[&str] =
-    &["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "jp2", "jpx", "j2k", "jb2", "jbig2", "pbm", "pgm", "ppm"];
+pub const PICTURES: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "jp2", "jpx", "j2k", "jb2", "jbig2", "pbm", "pgm", "ppm",
+];
 
 pub fn is_picture(path: &Path) -> bool {
     path.extension().is_some_and(|e| PICTURES.iter().any(|p| e.eq_ignore_ascii_case(p)))
@@ -94,6 +104,7 @@ impl Dialogs {
                 .add_filter("PDF и картинки", &all)
                 .add_filter("Документы PDF", pdf)
                 .add_filter("Картинки", PICTURES),
+            Purpose::Picture { .. } => dialog.set_title("Выберите картинку").add_filter("Картинки", PICTURES),
             Purpose::SaveAs { .. } => dialog.set_title("Сохранить как").add_filter("Документ PDF", pdf),
             Purpose::Extract { .. } => {
                 dialog.set_title("Сохранить выбранные страницы в новый файл").add_filter("Документ PDF", pdf)
@@ -105,6 +116,7 @@ impl Dialogs {
                 Purpose::SaveAs { .. } | Purpose::Extract { .. } => {
                     dialog.save_file().map(with_pdf_extension).into_iter().collect()
                 }
+                Purpose::Picture { .. } => dialog.pick_file().into_iter().collect(),
                 _ => dialog.pick_files().unwrap_or_default(),
             };
             results.lock().unwrap().push((purpose, files));
