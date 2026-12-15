@@ -9,7 +9,7 @@ use common::{Opened, build, save, temp};
 use koko_engine::content::Align;
 use koko_engine::images::PictureSource;
 use koko_engine::objects::{Draft, EditChar, Grouping, PageObjects, Shape, Text, TextEdit, TextTarget};
-use koko_engine::pages::PageKey;
+use koko_engine::pages::{Layers, PageKey, Thing};
 use koko_engine::pdf::sysfont::system_fonts;
 use koko_engine::pdf::{Document, Matrix, Point};
 use koko_engine::session::{Action, Notice};
@@ -197,10 +197,20 @@ fn an_abandoned_text_leaves_no_trace() {
     assert_eq!(texts(&doc, 0), [PARAGRAPH.join(" ")]);
 }
 
-/// A large drawing is not interpreted again for every letter. What is shown while somebody is typing has to look
-/// like the page that is there in the end.
+/// Draws a page that consists of two layers the way the window does: the page below, then the thing above it.
+fn draw_layers(doc: &Opened, layers: &Layers) -> Vec<u8> {
+    let mut page = doc.draw_key(layers.below, [595, 842], 1.0);
+    for (below, above) in page.chunks_mut(4).zip(doc.draw_key(layers.above, [595, 842], 1.0).chunks(4)) {
+        let rest = 255 - u32::from(above[3]);
+        (0..3).for_each(|i| below[i] = (u32::from(above[i]) + (u32::from(below[i]) * rest + 127) / 255) as u8);
+    }
+    page
+}
+
+/// A large page is not drawn again for every letter: the text that is being changed is lifted off it. What is shown
+/// meanwhile has to look like the page that is there in the end.
 #[test]
-fn large_drawings_show_letters_at_once() {
+fn texts_are_lifted_off_large_pages() {
     let path = temp("content-drawing.pdf");
     let mut content = String::from("0.6 G 0.3 w\n");
     for n in 0..16_000 {
@@ -214,39 +224,68 @@ fn large_drawings_show_letters_at_once() {
     let (key, objects) = objects(&doc, 0, Grouping::Lines);
     let first = objects.texts.iter().position(|t| t.chars.iter().collect::<String>() == "A label").unwrap();
     let entry = |doc: &Opened| doc.session.status().pages.entries[0];
+    // Colors may differ a little where half-transparent edges of letters are put on the page.
     let differ = |a: &[u8], b: &[u8]| {
-        let pixels = a.chunks(4).zip(b.chunks(4)).enumerate().filter(|(_, (a, b))| a != b);
+        let is_other = |(a, b): (&[u8], &[u8])| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > 2);
+        let pixels = a.chunks(4).zip(b.chunks(4)).enumerate().filter(|(_, pair)| is_other(*pair));
         pixels.map(|(i, _)| Point::new((i % 595) as f32 + 0.5, (i / 595) as f32 + 0.5)).collect::<Vec<_>>()
     };
 
     let existing = TextTarget::Existing { key, grouping: Grouping::Lines, index: first };
     let new = TextTarget::New { at: Point::new(300.0, 200.0) };
-    for (target, like, text) in [(existing, Some(0), unchanged(&objects.texts[first])), (new, None, Vec::new())] {
-        let mut last = Vec::new();
+    for (target, thing, like, text) in [
+        (existing, Thing::Text(first), Some(0), unchanged(&objects.texts[first])),
+        (new, Thing::NewText, None, Vec::new()),
+    ] {
+        // Before anything has changed, the text is lifted already, and the document is still unmodified.
+        let shape = if like.is_some() { objects.texts[first].shape } else { shape() };
+        let page = entry(&doc).id;
+        let edit = TextEdit { page, target: target.clone(), chars: text.clone(), shape };
+        doc.session.draft_text(edit, 1);
+        wait_draft(&doc, 1);
+        let layers = entry(&doc).layers.expect("the text is lifted off the page");
+        assert_eq!((layers.original, layers.thing), (key, thing));
+        assert_eq!(layers.below == key, like.is_none(), "nothing has to be removed for new text");
+        assert!(differ(&before, &draw_layers(&doc, &layers)).is_empty(), "the page looks as before");
+        assert!(!doc.session.status().modified);
+
         for (number, word) in ["x", " in red", " Ж"].into_iter().enumerate() {
-            let shape = if like.is_some() { objects.texts[first].shape } else { shape() };
-            let mut chars = [text.clone(), typed(word, like)].concat();
+            let (mut chars, mut shape) = ([text.clone(), typed(word, like)].concat(), shape);
             for c in chars.iter_mut().filter(|c| c.keep.is_none()) {
                 (c.color, c.face, c.size) = (Some([200, 0, 0]), Some(arial()), Some(20.0));
             }
-            let edit = TextEdit { page: entry(&doc).id, target: target.clone(), chars, shape };
-            doc.session.draft_text(edit, number as u64 + 1);
-            wait_draft(&doc, number as u64 + 1);
-            let like = entry(&doc).like.expect("the drawing stays as it is");
-            assert_eq!(like.key, key);
-            last = doc.draw_scaled(0, 1.0);
-            let changed = differ(&before, &last);
-            assert!(changed.len() > 20 && changed.iter().all(|p| like.area.contains(*p)), "{word}: {:?}", like.area);
+            shape.offset = Point::new(30.0 * number as f32, 7.0);
+            doc.session.draft_text(TextEdit { page, target: target.clone(), chars, shape }, number as u64 + 2);
+            wait_draft(&doc, number as u64 + 2);
+            let next = entry(&doc).layers.expect("the text stays lifted");
+            assert_eq!((next.below, next.hole), (layers.below, layers.hole), "the page below is drawn only once");
+            assert_eq!(next.place, Matrix::translate(shape.offset.x, shape.offset.y));
+            let shown = draw_layers(&doc, &next);
+            let changed = differ(&before, &shown);
+            let expected = |p: &Point| next.area.contains(*p) || next.hole.contains(*p);
+            assert!(changed.len() > 20 && changed.iter().all(expected), "{word}: {next:?}");
+            // The document itself has the same change, though letters that touch may cover each other the other way round.
+            assert!(differ(&shown, &doc.draw_scaled(0, 1.0)).len() < 10, "{word}: the page really looks different");
         }
+        let last = doc.draw_scaled(0, 1.0);
         doc.session.finish_draft(true);
         doc.settle();
-        assert!(entry(&doc).like.is_none() && entry(&doc).key != key);
-        let real = doc.draw_scaled(0, 1.0);
-        assert!(differ(&last, &real).is_empty(), "the page looks different in the end");
+        assert!(entry(&doc).layers.is_none() && entry(&doc).key != key);
+        assert!(differ(&last, &doc.draw_scaled(0, 1.0)).is_empty(), "the page looks different in the end");
         doc.session.undo();
         doc.settle();
         assert_eq!(entry(&doc).key, key);
     }
+
+    // Taking hold of something without changing it leaves no trace.
+    let chars = unchanged(&objects.texts[first]);
+    let target = TextTarget::Existing { key, grouping: Grouping::Lines, index: first };
+    let edit = TextEdit { page: entry(&doc).id, target, chars, shape: objects.texts[first].shape };
+    doc.session.draft_text(edit, 1);
+    wait_draft(&doc, 1);
+    doc.session.finish_draft(true);
+    doc.settle();
+    assert_eq!((entry(&doc).key, doc.session.status().undo), (key, None));
 }
 
 fn picture(name: &str) -> PictureSource {

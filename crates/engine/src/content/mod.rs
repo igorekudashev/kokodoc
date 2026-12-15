@@ -23,6 +23,6 @@ pub use blocks::{Align, TextBlock, find_blocks};
 pub use edit::{Editor, TextChange};
 pub use fonts::{FaceId, FontBook};
 pub use interp::read_page;
-pub use layout::{BlockChange, CharStyle, Frame, LaidLine, NewChar, layout};
+pub use layout::{BlockChange, CharStyle, Frame, LaidLine, NewChar, layout, layout_whole};
 pub use lines::{Line, LineChar, LineGlyph, find_lines};
 pub use model::*;

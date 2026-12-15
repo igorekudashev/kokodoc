@@ -17,7 +17,9 @@
 //! type привет
 //! paste "one\ntwo"            like Ctrl+V; `\n` is a line break
 //! paste picture 300 200       a half-transparent picture of this size comes from the clipboard
-//! steps 5                     let some frames pass
+//! steps 5                     let some frames pass; `wait 500` the same for so many milliseconds
+//! glide 900 400 60            move the mouse there in 60 frames, as fast as a screen shows them; prints how long the
+//!                             frames took and in how many of them something was still being drawn
 //! page 5000                   go to a page and wait until it is drawn
 //! browse 1 100 1              go through pages: from, to, step
 //! memory                      print the memory used by the program
@@ -161,6 +163,29 @@ fn main() {
             }
             ["echo", ..] => println!("{}", line["echo".len()..].trim_start()),
             ["steps", n] => harness.run_steps(n.parse().unwrap()),
+            ["wait", ms] => {
+                let end = Instant::now() + Duration::from_millis(ms.parse().unwrap());
+                while Instant::now() < end {
+                    harness.run_steps(1);
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+            }
+            ["glide", x, y, n] => {
+                let (from, to, n) = (pointer(&harness), point(x, y), n.parse::<u32>().unwrap());
+                let (mut longest, mut total, mut unfinished) = (Duration::ZERO, Duration::ZERO, 0);
+                for i in 1..=n {
+                    let start = Instant::now();
+                    harness.event(Event::PointerMoved(from + (to - from) * (i as f32 / n as f32)));
+                    harness.run_steps(1);
+                    let took = start.elapsed();
+                    (longest, total) = (longest.max(took), total + took);
+                    unfinished += u32::from(!harness.state().is_settled());
+                    std::thread::sleep(Duration::from_millis(16).saturating_sub(took));
+                }
+                let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                println!("{n} frames: {:.1} ms on average, {:.1} at most", ms(total / n), ms(longest));
+                println!("something was still being drawn in {unfinished} of them");
+            }
             ["shot", file] => {
                 let mut image = harness.render().expect("cannot render");
                 let background = background(&harness);
@@ -362,6 +387,10 @@ fn copied(harness: &Harness<App>) -> Option<String> {
 /// The real window is filled with this color before anything is drawn, the harness leaves it transparent.
 fn background(harness: &Harness<App>) -> [f32; 4] {
     eframe::App::clear_color(harness.state(), &harness.ctx.global_style().visuals)
+}
+
+fn pointer(harness: &Harness<App>) -> Pos2 {
+    harness.ctx.pointer_latest_pos().expect("the mouse has not been moved yet")
 }
 
 /// Runs frames until all background work has arrived on screen; returns how long it took.

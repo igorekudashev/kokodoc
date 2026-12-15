@@ -237,6 +237,12 @@ impl PageView {
         Some((page, Point::new(local.x, local.y)))
     }
 
+    /// A place on screen in the coordinates of a page, even if it is outside of this page.
+    pub fn locate_on(&self, page: usize, at: Pos2) -> Point {
+        let local = (at - self.page_rect(page).min) / self.zoom;
+        Point::new(local.x, local.y)
+    }
+
     fn zoom_at(&mut self, zoom: f32, anchor: Pos2) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         if zoom == self.zoom || self.column.is_empty() {
@@ -396,6 +402,12 @@ impl PageView {
         }
         let scale = self.sharp_zoom * self.pixels_per_point;
 
+        // Before anything is painted, so that a thing and its frame move together with the pointer.
+        if let Some(edit) = &mut edit {
+            edit.follow_pointer(ui, &response, self, session, status);
+        }
+        let lifts = edit.as_ref().map(|edit| edit.lifts()).unwrap_or_default();
+
         let mut wanted = Vec::new();
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
         for page in visible.clone() {
@@ -404,14 +416,14 @@ impl PageView {
             let part = rect.intersect(area);
             let in_pixels = |p: Pos2| ((p - rect.min) / self.zoom * scale).to_pos2();
             let part = Rect::from_min_max(in_pixels(part.min), in_pixels(part.max));
-            let needed = cache.needed(session.id(), renderer, &entry, scale, part);
+            let needed = cache.needed(session.id(), renderer, &entry, scale, part, &lifts);
             let is_sharp = needed.iter().all(|(_, missing)| !missing) && self.sharp_zoom == self.zoom;
             if is_sharp {
-                cache.drop_outdated(entry.key, scale);
+                cache.drop_outdated(&entry, scale);
                 cache.is_complete(&entry, Spot::Main);
             }
             let clipped = painter.with_clip_rect(rect.intersect(area));
-            cache.paint(&clipped, &entry, rect, scale, Spot::Main, is_sharp);
+            cache.paint(&clipped, &entry, rect, scale, Spot::Main, is_sharp, &lifts);
             painter.rect_stroke(rect, 0.0, border, StrokeKind::Outside);
             if !cache.has_page(&entry) {
                 self.placeholder(&painter, renderer, page, entry.key, rect);
@@ -463,7 +475,7 @@ impl PageView {
             let size = area.size() * self.pixels_per_point;
             let left = ((entry.width * scale - size.x) / 2.0).max(0.0);
             let part = Rect::from_min_size(pos2(left, edge), size);
-            let needed = cache.needed(session.id(), renderer, &entry, scale, part);
+            let needed = cache.needed(session.id(), renderer, &entry, scale, part, &[]);
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
         wanted
@@ -478,7 +490,9 @@ impl PageView {
             if let Some((_, (page, p))) = on_page.filter(|(at, (page, _))| self.page_rect(*page).contains(*at)) {
                 let entry = &self.pages.entries[page];
                 self.under.place = Some((entry.id, p));
-                if let Some(details) = session.page_details(entry.key) {
+                // The page before the change that is going on: its text is known already.
+                let key = entry.layers.map_or(entry.key, |layers| layers.original);
+                if let Some(details) = session.page_details(key) {
                     self.under.text = selection::char_under(&details.text, p).is_some();
                     self.under.link = details.links.iter().find(|l| l.rect.contains(p)).cloned();
                     let file = details.files.iter().find(|f| f.rect.contains(p));

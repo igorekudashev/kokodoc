@@ -170,15 +170,19 @@ impl Opened {
     /// `scale` is in pixels per point; the pixels are RGBA.
     pub fn draw_scaled(&self, page: usize, scale: f32) -> Vec<u8> {
         let entry = self.session.status().pages.entries[page];
-        let size = [entry.width, entry.height].map(|s| (s * scale) as u32);
-        let id = TileId::new(entry.key, scale, 0, 0, size[0], size[1]);
+        self.draw_key(entry.key, [entry.width, entry.height].map(|s| (s * scale) as u32), scale)
+    }
+
+    /// Draws the upper left corner of anything that the program can draw.
+    pub fn draw_key(&self, key: PageKey, size: [u32; 2], scale: f32) -> Vec<u8> {
+        let id = TileId::new(key, scale, 0, 0, size[0], size[1]);
         self.renderer.set_wanted(self.session.shared(), vec![id]);
         let start = Instant::now();
         loop {
             if let Some(tile) = self.renderer.take_results().into_iter().find(|t| t.id == id) {
                 return tile.rgba;
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", self.renderer.failure(entry.key));
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", self.renderer.failure(key));
             std::thread::sleep(Duration::from_millis(1));
         }
     }

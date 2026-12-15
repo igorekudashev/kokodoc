@@ -258,17 +258,17 @@ impl Thumbnails {
         // A thumbnail is one picture whatever the page consists of.
         let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
         // While a large drawing is being edited, its thumbnail can wait: it takes longer than all the rest.
-        let waits = entry.like.is_some();
+        let waits = entry.layers.is_some();
         let needed = match waits {
             true => Vec::new(),
-            false => cache.needed(view.session.id(), view.renderer, entry, scale, whole),
+            false => cache.needed(view.session.id(), view.renderer, entry, scale, whole, &[]),
         };
         let is_sharp = !waits && needed.iter().all(|(_, missing)| !missing);
         if is_sharp {
             cache.is_complete(entry, Spot::Panel);
         }
         let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-        cache.paint(&clipped, entry, rect, scale, Spot::Panel, is_sharp);
+        cache.paint(&clipped, entry, rect, scale, Spot::Panel, is_sharp, &[]);
         let stroke = if is_current { Stroke::new(2.0, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
         painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
         painter.text(

@@ -116,6 +116,7 @@ pub struct kk_list_stats {
     pub images: u32,
     pub shades: u32,
     pub image_pixels: u64,
+    pub largest_image: u64,
     pub memory: u64,
 }
 
@@ -312,8 +313,8 @@ unsafe extern "C" {
     pub fn kk_set_min_line_width(ctx: Ctx, width: f32);
     pub fn kk_render(
         ctx: Ctx,
-        lists: *const List,
-        count: c_int,
+        list: List,
+        clear: c_int,
         ctm: *const Matrix,
         x: c_int,
         y: c_int,

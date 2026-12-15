@@ -293,7 +293,7 @@ impl Run {
         settle(&self.session)?;
         let after = self.entries();
         // Finishing an older draft can give its page another key.
-        let changed = |(a, b): &(&PageEntry, &PageEntry)| a.key != b.key && a.like.is_none();
+        let changed = |(a, b): &(&PageEntry, &PageEntry)| a.key != b.key && a.layers.is_none();
         let changed: Vec<PageId> = before.iter().zip(&after).filter(changed).map(|(a, _)| a.id).collect();
         if before.len() != after.len() || changed.iter().any(|id| *id != entry.id) || !keep && !changed.is_empty() {
             return Err("typing has changed other pages".into());

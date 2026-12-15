@@ -44,7 +44,7 @@ impl TileId {
 
 pub struct Tile {
     pub id: TileId,
-    /// Opaque RGBA.
+    /// Opaque RGBA for pages, transparent and premultiplied for what lies above a page.
     pub rgba: Vec<u8>,
     pub stats: ListStats,
 }
@@ -56,15 +56,15 @@ pub enum PageWeight {
     Light,
     /// Large pictures: decoding dominates and must happen once, so one thread at a time.
     Images,
-    /// Many lines: small tiles drawn by many threads.
+    /// Very many lines, texts or small pictures: small tiles drawn by many threads.
     Vector,
 }
 
 impl PageWeight {
     pub fn of(stats: &ListStats) -> Self {
-        if stats.paths + stats.shades * 50 > 15_000 {
+        if stats.paths + stats.texts + stats.images * 10 + stats.shades * 50 > 15_000 {
             Self::Vector
-        } else if stats.image_pixels > 1_500_000 {
+        } else if stats.largest_image > 1_500_000 {
             Self::Images
         } else {
             Self::Light
@@ -96,13 +96,13 @@ impl Lists {
         }
     }
 
-    fn insert(&mut self, key: PageKey, list: koko_mupdf::Result<DisplayList>) {
+    fn insert(&mut self, key: PageKey, list: koko_mupdf::Result<Arc<DisplayList>>) {
         self.forget(key);
         let state = match list {
             Ok(list) => {
                 self.memory += list.stats().memory;
                 self.order.push_back(key);
-                ListState::Ready(Arc::new(list))
+                ListState::Ready(list)
             }
             Err(_) => ListState::Failed,
         };
@@ -228,7 +228,7 @@ impl Renderer {
     }
 
     /// Called by the document thread: the list of a page with unsaved changes is ready.
-    pub(crate) fn finish_list(&self, doc: u64, page: PageKey, list: koko_mupdf::Result<DisplayList>) {
+    pub(crate) fn finish_list(&self, doc: u64, page: PageKey, list: koko_mupdf::Result<Arc<DisplayList>>) {
         let mut state = self.queue.state.lock();
         if let Err(e) = &list {
             state.failures.insert(page, e.message.clone());
@@ -370,7 +370,7 @@ fn worker(queue: &Queue) {
                 match list {
                     Some(Ok(list)) => {
                         if let Some(lists) = queue.state.lock().lists.get_mut(&shared.id) {
-                            lists.insert(page, Ok(list));
+                            lists.insert(page, Ok(Arc::new(list)));
                         }
                     }
                     // Only the document thread knows pages with unsaved changes; it calls finish_list(). It

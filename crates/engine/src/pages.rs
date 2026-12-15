@@ -62,15 +62,32 @@ pub struct PageEntry {
     pub to_view: Matrix,
     /// The size has been read from the file; until then it is a guess.
     pub measured: bool,
-    pub like: Option<Likeness>,
+    pub layers: Option<Layers>,
 }
 
-/// A page looks like another one everywhere except in `area` (in view space): most of it does not have to be
-/// drawn again.
+/// A page that takes long to draw, while something on it is being changed. It consists of two pictures: the page
+/// without the changed thing, and the thing alone. Only the second one changes, and it can be moved without
+/// drawing anything. All areas are in view space.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Likeness {
-    pub key: PageKey,
+pub struct Layers {
+    /// The page without the thing. It looks like `original` everywhere except in `hole`.
+    pub below: PageKey,
+    pub original: PageKey,
+    pub hole: Rect,
+    /// The thing alone, with nothing around it, and where it is.
+    pub above: PageKey,
     pub area: Rect,
+    pub thing: Thing,
+    /// Its position: the movement of a text from its original place, or the matrix of a picture.
+    pub place: Matrix,
+}
+
+/// Something on a page, counted as in [`crate::session::Session::page_objects`] for the original page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Thing {
+    NewText,
+    Text(usize),
+    Picture(usize),
 }
 
 impl PageEntry {
@@ -85,7 +102,7 @@ impl PageEntry {
             rotate: info.rotate,
             to_view: info.to_view,
             measured: true,
-            like: None,
+            layers: None,
         }
     }
 

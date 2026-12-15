@@ -195,6 +195,7 @@ struct Layouter<'a> {
     block: &'a TextBlock,
     chars: &'a [NewChar],
     frame: Frame,
+    whole: bool,
     /// The user has changed the shape of the block, so every line has to be set anew.
     reshaped: bool,
     fonts: &'a mut FontBook,
@@ -221,6 +222,30 @@ pub fn layout(
     frame: &Frame,
     fonts: &mut FontBook,
 ) -> Result<BlockChange> {
+    lay_out(doc, page, block, chars, frame, fonts, false)
+}
+
+/// The same, but everything is removed and drawn anew, also what could stay as it is.
+pub fn layout_whole(
+    doc: &Document,
+    page: &PageModel,
+    block: &TextBlock,
+    chars: &[NewChar],
+    frame: &Frame,
+    fonts: &mut FontBook,
+) -> Result<BlockChange> {
+    lay_out(doc, page, block, chars, frame, fonts, true)
+}
+
+fn lay_out(
+    doc: &Document,
+    page: &PageModel,
+    block: &TextBlock,
+    chars: &[NewChar],
+    frame: &Frame,
+    fonts: &mut FontBook,
+    whole: bool,
+) -> Result<BlockChange> {
     let space = usual_space(block);
     let mut layouter = Layouter {
         doc,
@@ -228,6 +253,7 @@ pub fn layout(
         block,
         chars,
         frame: *frame,
+        whole,
         reshaped: Frame { offset: Point::new(0.0, 0.0), ..*frame } != block.frame(),
         fonts,
         looks: HashMap::new(),
@@ -713,7 +739,7 @@ impl Layouter<'_> {
     /// Compares the new lines with the page: what did not move stays, the rest is drawn anew.
     fn build(mut self, lines: &[Composed]) -> BlockChange {
         let block = self.block;
-        let moved = self.frame.offset != Point::new(0.0, 0.0);
+        let moved = self.whole || self.frame.offset != Point::new(0.0, 0.0);
         let mut stays: Vec<Vec<bool>> = block.lines.iter().map(|l| vec![false; l.glyphs.len()]).collect();
         let mut result = BlockChange::default();
         let mut bounds = Rect::EMPTY;

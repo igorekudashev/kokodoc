@@ -73,6 +73,7 @@ typedef struct
 	uint32_t images;
 	uint32_t shades;
 	uint64_t image_pixels; /* total source pixels of all image draws */
+	uint64_t largest_image; /* pixels of the largest one */
 	uint64_t memory; /* approximate size of the list and the images it holds */
 } kk_list_stats;
 
@@ -108,6 +109,8 @@ static void count_image(fz_device *dev, fz_image *image)
 	kk_list_stats *s = ((stats_device *)dev)->stats;
 	s->images++;
 	s->image_pixels += (uint64_t)image->w * image->h;
+	if ((uint64_t)image->w * image->h > s->largest_image)
+		s->largest_image = (uint64_t)image->w * image->h;
 	s->memory += fz_image_size(((stats_device *)dev)->ctx, image);
 }
 
@@ -246,15 +249,15 @@ void kk_set_min_line_width(fz_context *ctx, float width)
 }
 
 /*
- * Rasterises the pixel rectangle (x, y, w, h) of the page scaled by `ctm` into tightly packed RGBA. The lists
- * are drawn one above the other. The background is opaque white, so premultiplied and straight alpha are the same.
+ * Rasterises the pixel rectangle (x, y, w, h) of the page scaled by `ctm` into tightly packed RGBA. The background
+ * is opaque white, so premultiplied and straight alpha are the same; or, if `clear` is set, there is none, and the
+ * result is premultiplied.
  */
-int kk_render(fz_context *ctx, fz_display_list *const *lists, int count, const fz_matrix *ctm, int x, int y, int w, int h, uint8_t *rgba, fz_cookie *cookie)
+int kk_render(fz_context *ctx, fz_display_list *list, int clear, const fz_matrix *ctm, int x, int y, int w, int h, uint8_t *rgba, fz_cookie *cookie)
 {
 	fz_pixmap *pix = NULL;
 	fz_device *dev = NULL;
 	fz_irect box = fz_make_irect(x, y, x + w, y + h);
-	int i;
 
 	fz_var(pix);
 	fz_var(dev);
@@ -262,10 +265,12 @@ int kk_render(fz_context *ctx, fz_display_list *const *lists, int count, const f
 	fz_try(ctx)
 	{
 		pix = fz_new_pixmap_with_bbox_and_data(ctx, fz_device_rgb(ctx), box, NULL, 1, rgba);
-		fz_clear_pixmap_with_value(ctx, pix, 255);
+		if (clear)
+			fz_clear_pixmap(ctx, pix);
+		else
+			fz_clear_pixmap_with_value(ctx, pix, 255);
 		dev = fz_new_draw_device(ctx, fz_identity, pix);
-		for (i = 0; i < count; i++)
-			fz_run_display_list(ctx, lists[i], dev, *ctm, fz_rect_from_irect(box), cookie);
+		fz_run_display_list(ctx, list, dev, *ctm, fz_rect_from_irect(box), cookie);
 		fz_close_device(ctx, dev);
 	}
 	fz_always(ctx)

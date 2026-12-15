@@ -140,9 +140,12 @@ impl Actor {
         match command {
             Command::Close | Command::Password(_) => {}
             Command::List(page) => {
-                let list = match self.pages.index_of(page) {
-                    Some(index) => guarded(|| self.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)),
-                    None => Err(Error::new("the page no longer exists")),
+                let list = match (self.draft.as_ref().and_then(|d| d.layer(page)), self.pages.index_of(page)) {
+                    (Some(list), _) => Ok(list),
+                    (None, Some(index)) => {
+                        guarded(|| self.doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None).map(Arc::new))
+                    }
+                    (None, None) => Err(Error::new("the page no longer exists")),
                 };
                 self.shared.renderer().finish_list(self.shared.id, page, list);
                 self.shared.wake();

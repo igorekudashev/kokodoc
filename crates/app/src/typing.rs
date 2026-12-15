@@ -101,7 +101,10 @@ pub struct Typing {
     next: Option<Attributes>,
     /// Positions of the characters as they are on the page right now, and the version they belong to.
     lines: Vec<TextLine>,
+    lines_offset: Point,
     shown: u64,
+    /// The last version of whatever was typed before.
+    first: u64,
     /// Latest version, and the carets of versions that are not on the page yet.
     version: u64,
     carets: VecDeque<(u64, usize, usize)>,
@@ -147,7 +150,9 @@ impl Typing {
             anchor: 0,
             next: None,
             lines: Vec::new(),
+            lines_offset: shape.offset,
             shown: version,
+            first: version,
             version,
             carets: VecDeque::new(),
             unsent: false,
@@ -195,7 +200,22 @@ impl Typing {
         self.version
     }
 
+    /// How far the text has been moved since the lines were laid out.
+    pub fn ahead(&self) -> Point {
+        Point::new(self.shape.offset.x - self.lines_offset.x, self.shape.offset.y - self.lines_offset.y)
+    }
+
     // ---- versions ----
+
+    /// The document has answered at least once.
+    pub fn is_known(&self) -> bool {
+        self.shown > self.first
+    }
+
+    /// Lets the document get ready for changes before there are any.
+    pub fn prepare(&mut self) {
+        self.unsent = true;
+    }
 
     /// The next version for the document, if there is one.
     pub fn take_request(&mut self) -> Option<(TextEdit, u64)> {
@@ -217,6 +237,7 @@ impl Typing {
         self.shown = draft.number;
         if draft.problem.is_none() {
             self.lines = draft.lines.clone();
+            self.lines_offset = draft.offset;
         }
         self.problem = draft.problem.clone();
         self.missing = draft.missing.clone();
@@ -676,8 +697,7 @@ mod tests {
         t.insert("в", 3.0);
         let (_, second) = t.take_request().unwrap();
         assert!(t.take_request().is_none());
-        let draft =
-            |number| Draft { number, lines: t.lines.clone(), missing: vec![], substitutes: vec![], problem: None };
+        let draft = |number| Draft { number, lines: t.lines.clone(), ..Draft::default() };
         let (one, two) = (draft(first), draft(second));
         t.receive(&one);
         assert_eq!(t.visible_caret().0, 2, "the new letter is not on the page yet");

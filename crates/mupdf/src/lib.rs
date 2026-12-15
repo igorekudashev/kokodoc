@@ -20,7 +20,7 @@ use std::sync::{Mutex, OnceLock};
 
 pub use document::{
     Changes, Char, Cookie, DisplayList, DocInfo, Document, Encryption, ImageInfo, LIST_ANNOTS, LIST_WIDGETS, Link,
-    ListStats, OutlineItem, PageInfo, PageText, SaveOptions, SaveProgress, TextLine, encode_jpeg,
+    ListStats, Operation, OutlineItem, PageInfo, PageText, SaveOptions, SaveProgress, TextLine, encode_jpeg,
 };
 pub use font::{Font, FontFile, FontFileInfo, FontInfo, Glyph};
 pub use geometry::{Matrix, Point, Quad, Rect};

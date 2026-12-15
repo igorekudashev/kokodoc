@@ -269,8 +269,9 @@ pub struct EditChar {
 pub struct Draft {
     /// Number of the request this answers.
     pub number: u64,
-    /// Positions of the characters, if it is a text.
+    /// Positions of the characters, if it is a text, and how far it is from its original place.
     pub lines: Vec<TextLine>,
+    pub offset: Point,
     /// Characters that no installed font can show.
     pub missing: Vec<char>,
     /// Fonts used in place of the original one.

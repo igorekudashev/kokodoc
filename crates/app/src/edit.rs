@@ -14,13 +14,14 @@ use eframe::egui::{
 };
 use koko_engine::content::Align;
 use koko_engine::objects::{Grouping, PageObjects, Picture, Shape, Text, TextLine, TextTarget, unit_quad};
-use koko_engine::pages::{PageId, PageKey};
+use koko_engine::pages::{Layers, PageId, PageKey, Thing};
 use koko_engine::pdf::sysfont::{system_fonts, system_fonts_if_ready};
 use koko_engine::pdf::{Matrix, Point, Quad};
 use koko_engine::session::{Session, Status};
 
 use crate::pagemenu::Editing;
 use crate::theme::ACCENT;
+use crate::tiles::Lift;
 use crate::typing::{Attributes, Step, StyleChange, Typing};
 use crate::view::{PageView, quad_shape};
 
@@ -75,6 +76,10 @@ pub struct EditMode {
     /// What was under the pointer when the right button was clicked.
     under: Editing,
     gesture: Option<Gesture>,
+    /// The last thing that was put down. The page may need a moment to show it at its new place.
+    dropped: Option<Lift>,
+    /// The page under a new text, see [`Lift::original`].
+    new_text_on: Option<PageKey>,
     /// Look of new text: the one used last.
     style: Attributes,
     /// Drafts are numbered without gaps over the whole life of the document.
@@ -153,6 +158,7 @@ impl EditMode {
     pub fn finish(&mut self, session: &Session) {
         self.gesture = None;
         let Some(mut typing) = self.typing.take() else { return };
+        self.dropped = self.lift_of(&typing);
         self.send(&mut typing, session);
         // New text without characters leaves nothing behind.
         session.finish_draft(typing.changed && !(typing.is_new() && typing.is_empty()));
@@ -175,6 +181,48 @@ impl EditMode {
     /// Whether [`EditMode::travel`] would change anything.
     pub fn can_travel(&self, forward: bool) -> bool {
         self.typing.as_ref().is_some_and(|t| t.can_travel(forward))
+    }
+
+    // ---- moving things ----
+
+    /// Where the things are that the user is moving or has just moved.
+    pub fn lifts(&self) -> Vec<Lift> {
+        let picture = self.picture.as_ref().filter(|_| matches!(self.gesture, Some(Gesture::Picture { .. })));
+        let picture = picture.map(ChosenPicture::lift);
+        let text = self.typing.as_ref().and_then(|typing| self.lift_of(typing));
+        text.or(picture).into_iter().chain(self.dropped).collect()
+    }
+
+    fn lift_of(&self, typing: &Typing) -> Option<Lift> {
+        let (original, thing) = match typing.target {
+            TextTarget::Existing { key, index, .. } => (key, Thing::Text(index)),
+            TextTarget::New { .. } => (self.new_text_on?, Thing::NewText),
+        };
+        let offset = typing.shape().offset;
+        Some(Lift { original, thing, place: Matrix::translate(offset.x, offset.y) })
+    }
+
+    /// Moves what is being dragged. Call before the pages are painted.
+    pub fn follow_pointer(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        view: &PageView,
+        session: &Session,
+        status: &Status,
+    ) {
+        let new = self.typing.as_ref().filter(|t| t.is_new() && t.is_known());
+        self.new_text_on = new.and_then(|t| layers(status, t.page)).map(|layers| layers.original);
+        let page = match &self.gesture {
+            Some(Gesture::Picture { .. }) => self.picture.as_ref().map(|p| p.page),
+            Some(_) => self.typing.as_ref().map(|t| t.page),
+            None => None,
+        };
+        let at = response.interact_pointer_pos().filter(|_| response.dragged_by(PointerButton::Primary));
+        if let (Some(at), Some(page)) = (at, page.and_then(|page| status.pages.index_of_id(page))) {
+            let (now, free) = ui.input(|i| (i.time, i.modifiers.shift));
+            self.drag(session, status, view.locate_on(page, at), now, free);
+        }
     }
 
     // ---- the menu ----
@@ -203,7 +251,9 @@ impl EditMode {
             pitch: 1.2 * size,
         };
         let target = TextTarget::New { at: Point::new(at.x, at.y + 0.35 * size) };
-        self.typing = Some(Typing::new(page, target, self.style.clone(), shape, self.version));
+        let mut typing = Typing::new(page, target, self.style.clone(), shape, self.version);
+        typing.prepare();
+        self.typing = Some(typing);
     }
 
     /// Types a text at once, as if it came from the keyboard.
@@ -401,6 +451,7 @@ impl EditMode {
         for page in visible {
             let entry = &status.pages.entries[page];
             if Some(entry.id) != busy_page
+                && entry.layers.is_none()
                 && let Some(found) = session.page_objects(entry.key, self.grouping)
             {
                 objects.push((page, entry.id, entry.key, found));
@@ -456,7 +507,11 @@ impl EditMode {
         self.show_picture(&place, painter, status);
         self.pointer(ui, response, &place, session, status, &objects, at);
         if let Some(mut typing) = self.typing.take() {
-            self.send(&mut typing, session);
+            // A text that is lifted off the page can be dragged without asking the document.
+            let is_dragged = matches!(self.gesture, Some(Gesture::MoveText { moved: true, .. }));
+            if !is_dragged || !is_lifted(status, typing.page) {
+                self.send(&mut typing, session);
+            }
             self.typing = Some(typing);
         }
     }
@@ -502,6 +557,7 @@ impl EditMode {
         let text = Arc::new(found.texts[index].clone());
         let mut typing = Typing::existing(*id, target, text, 0, self.version);
         typing.place_caret(typing.index_at(at), false);
+        typing.prepare();
         self.typing = Some(typing);
         self.picture = None;
     }
@@ -576,12 +632,15 @@ impl EditMode {
         let Some(typing) = &self.typing else { return };
         let Some(page) = status.pages.index_of_id(typing.page) else { return };
         let Some((line, area)) = self.text_frame() else { return };
-        let rect = place.view.page_rect(page);
+        let ahead = if is_lifted(status, typing.page) { typing.ahead() } else { Point::default() };
+        let ahead = vec2(ahead.x, ahead.y) * place.view.zoom();
+        let painter = &painter.clone();
+        let rect = place.view.page_rect(page).translate(ahead);
         for quad in typing.selection_shapes() {
             painter.add(quad_shape(rect, place.view.zoom(), &quad, SELECTION));
         }
         let pad = 4.0 / place.view.zoom();
-        let corner = |x: f32, y: f32| place.screen(page, line.at(x, y));
+        let corner = |x: f32, y: f32| place.screen(page, line.at(x, y)) + ahead;
         let area = area.expand(pad);
         let points = [
             corner(area.left(), area.max.y),
@@ -590,8 +649,8 @@ impl EditMode {
             corner(area.left(), area.min.y),
         ];
         outline(painter, points, Stroke::new(1.0, ACCENT));
-        move_grip(painter, self.move_grip(place, page, &line, &area));
-        let widen = self.widen_grip(place, page, &line, &area);
+        move_grip(painter, self.move_grip(place, page, &line, &area) + ahead);
+        let widen = self.widen_grip(place, page, &line, &area) + ahead;
         painter.circle(widen, 5.0, Color32::WHITE, Stroke::new(1.5, ACCENT));
 
         let (foot, head) = typing.caret_shape().unwrap_or((line.at(0.0, line.descent), line.at(0.0, line.ascent)));
@@ -599,7 +658,7 @@ impl EditMode {
         let blink = ((now - self.caret_since) / 0.53) as i64 % 2 == 0;
         if blink {
             let stroke = Stroke::new(2.0, Color32::from_rgb(0x14, 0x46, 0xA8));
-            painter.line_segment([place.screen(page, foot), place.screen(page, head)], stroke);
+            painter.line_segment([place.screen(page, foot) + ahead, place.screen(page, head) + ahead], stroke);
         }
         place.ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -674,7 +733,6 @@ impl EditMode {
     ) {
         let Some(at) = at else { return };
         let Some((page, p)) = place.view.locate(at) else { return };
-        let now = ui.input(|i| i.time);
         let own_page = |id: PageId| status.pages.index_of_id(id) == Some(page);
         let on_text_page = self.typing.as_ref().is_some_and(|t| own_page(t.page));
         let on_picture_page = self.picture.as_ref().is_some_and(|c| own_page(c.page));
@@ -708,8 +766,7 @@ impl EditMode {
             return;
         }
         if response.dragged_by(PointerButton::Primary) {
-            self.drag(session, status, p, now, ui.input(|i| i.modifiers.shift));
-            return;
+            return; // see `follow_pointer`
         }
         if self.gesture.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.release(session);
@@ -752,7 +809,8 @@ impl EditMode {
             && let Some(handle) = self.picture_handle(place, status, at, p)
             && let Some(chosen) = &self.picture
         {
-            self.gesture = Some(Gesture::Picture { handle, from: p, matrix: chosen.matrix, moved: false });
+            let matrix = chosen.matrix;
+            self.grab_picture(session, handle, p, matrix);
             return;
         }
 
@@ -775,11 +833,23 @@ impl EditMode {
                 let bounds = found.pictures[index].visible;
                 let is_background = bounds.width() * bounds.height() > 0.85 * entry.width * entry.height;
                 if !is_background {
-                    self.gesture = Some(Gesture::Picture { handle: INSIDE, from: p, matrix, moved: false });
+                    self.grab_picture(session, INSIDE, p, matrix);
                 }
             }
             None => {}
         }
+    }
+
+    /// Begins to drag the chosen picture. The document hears of it at once, to have the page ready.
+    fn grab_picture(&mut self, session: &Session, handle: Handle, from: Point, matrix: Matrix) {
+        self.gesture = Some(Gesture::Picture { handle, from, matrix, moved: false });
+        self.send_picture(session);
+    }
+
+    fn send_picture(&mut self, session: &Session) {
+        let Some(chosen) = &self.picture else { return };
+        self.version += 1;
+        session.draft_picture(chosen.page, chosen.key, chosen.index, chosen.matrix, self.version);
     }
 
     fn drag(&mut self, session: &Session, status: &Status, p: Point, now: f64, free: bool) {
@@ -823,21 +893,41 @@ impl EditMode {
                     return;
                 }
                 chosen.matrix = place;
-                self.version += 1;
-                session.draft_picture(chosen.page, chosen.key, chosen.index, chosen.matrix, self.version);
+                if !is_lifted(status, chosen.page) {
+                    self.send_picture(session);
+                }
             }
             None => {}
         }
     }
 
     fn release(&mut self, session: &Session) {
-        if let Some(Gesture::Picture { moved: true, .. }) = self.gesture.take()
-            && let Some(chosen) = &self.picture
-        {
-            session.finish_draft(true);
+        let Some(Gesture::Picture { moved, .. }) = self.gesture.take() else { return };
+        if moved {
+            // The page may not know the last place yet.
+            self.send_picture(session);
+        }
+        session.finish_draft(moved);
+        if let Some(chosen) = self.picture.as_ref().filter(|_| moved) {
+            self.dropped = Some(chosen.lift());
             self.awaited = Some(Awaited { page: chosen.page, quad: Some(unit_quad(&chosen.matrix)) });
         }
     }
+}
+
+impl ChosenPicture {
+    fn lift(&self) -> Lift {
+        Lift { original: self.key, thing: Thing::Picture(self.index), place: self.matrix }
+    }
+}
+
+fn layers(status: &Status, page: PageId) -> Option<Layers> {
+    status.pages.entries[status.pages.index_of_id(page)?].layers
+}
+
+/// Whether the changed thing is a picture of its own, see [`Layers`].
+fn is_lifted(status: &Status, page: PageId) -> bool {
+    layers(status, page).is_some()
 }
 
 fn is_function_key(key: Key) -> bool {

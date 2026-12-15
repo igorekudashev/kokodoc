@@ -4,22 +4,23 @@
 //! back the previous one and is then applied to the original page, so the page always shows exactly what will
 //! be saved. Finishing closes the operation: the whole editing session becomes one step of the history.
 //!
-//! Interpreting a large drawing again for every letter would take too long. Such a page is interpreted once
-//! without the text, and the versions of the text are drawn above it (see [`Shortcut`]). When the text is
-//! finished, the page is drawn as it really is.
+//! Drawing a large page again for every letter would take too long. There the changed thing is lifted off the
+//! page (see [`Lifted`] and [`Layers`]): the page without it is drawn once, and then only the thing itself. When
+//! the change is finished, the page is drawn as it really is.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use koko_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Point, Rect, Result};
+use koko_mupdf::{DisplayList, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Matrix, Operation, Point, Rect, Result};
 
 use crate::actor::Actor;
-use crate::content::{Editor, PageModel, TextBlock, TextChange, layout, read_page};
+use crate::content::{Editor, PageModel, TextBlock, TextChange, layout, layout_whole, read_page};
 use crate::images::{self, PictureSource};
 use crate::objects::{Draft, TextEdit, TextTarget, blocks, unit_quad};
-use crate::pages::{Likeness, PageEntry, PageId, PageKey};
+use crate::pages::{Layers, PageEntry, PageId, PageKey, Thing};
 use crate::render::PageWeight;
 use crate::safety::guarded;
-use crate::session::Action;
+use crate::session::{Action, Shared};
 
 /// A change of the pictures of a page. Positions are in view space; `picture` counts the pictures of the page
 /// as it looked under `key`.
@@ -99,18 +100,24 @@ pub(crate) struct OpenDraft {
     to_view: Matrix,
     /// An operation with changes is open.
     applied: bool,
-    shortcut: Option<Shortcut>,
+    /// The page takes long to draw.
+    is_slow: bool,
+    lifted: Option<Lifted>,
 }
 
-/// For pages that take long to interpret.
-struct Shortcut {
-    /// The page before the change.
-    whole: Arc<DisplayList>,
-    /// The page without what is being changed, and the glyphs that are missing in it.
-    rest: Option<(Vec<usize>, Arc<DisplayList>)>,
-    /// The last version and the area in which it differs from the original.
-    drawn: Option<(DisplayList, Rect)>,
+/// What is being changed, lifted off a page that takes long to draw.
+struct Lifted {
+    /// The page without it; the page itself, if the thing is new.
+    below: (PageKey, Arc<DisplayList>),
+    hole: Rect,
+    /// The last version of the thing alone.
+    above: Option<(PageKey, Arc<DisplayList>)>,
+    area: Rect,
+    place: Matrix,
 }
+
+/// Pages that take longer than this to read are not drawn again for every version of a change.
+const SLOW: Duration = Duration::from_millis(6);
 
 impl OpenDraft {
     /// The page differs from its state before.
@@ -130,45 +137,41 @@ impl OpenDraft {
     }
 }
 
-impl Shortcut {
-    /// Makes sure that `rest` is the page without the glyphs that the change removes, or without the picture.
-    fn prepare(
-        &mut self,
-        doc: &Document,
-        editor: &mut Editor,
-        index: usize,
-        model: &PageModel,
-        change: Option<&TextChange>,
-        picture: Option<usize>,
-    ) -> Result<()> {
-        let removed = change.map_or(&[][..], |c| &c.remove);
-        if self.rest.as_ref().is_some_and(|(known, _)| known == removed) {
-            return Ok(());
-        }
-        let rest = if removed.is_empty() && picture.is_none() {
-            self.whole.clone()
-        } else {
-            // Taken back at once.
-            let _operation = doc.begin_operation("Draft")?;
-            if let Some(change) = change {
-                let nothing = TextChange { runs: Vec::new(), at: None, ..change.clone() };
-                editor.apply(doc, index, model, &nothing)?;
-            } else if let Some(picture) = picture {
-                editor.remove_picture(doc, index, model, picture)?;
-            }
-            Arc::new(doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)?)
-        };
-        self.rest = Some((removed.to_vec(), rest));
-        Ok(())
+impl OpenDraft {
+    /// Drawing commands of a layer. They are kept here, because nobody could make them again.
+    pub fn layer(&self, key: PageKey) -> Option<Arc<DisplayList>> {
+        let lifted = self.lifted.as_ref()?;
+        let layers = [Some(&lifted.below), lifted.above.as_ref()];
+        layers.into_iter().flatten().find(|(known, _)| *known == key).map(|(_, list)| list.clone())
     }
 
-    /// `area`: where the page differs from the original, in view space.
-    fn show(&mut self, above: &DisplayList, area: Rect) {
-        // Letters can be larger than their font says.
-        let margin = (0.5 * area.height().min(area.width())).clamp(2.0, 40.0);
-        let area = Rect::new(area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin);
-        self.drawn = self.rest.as_ref().map(|(_, rest)| (rest.covered_by(above), area));
+    /// How the page is put together at the moment, if something is lifted off it.
+    fn layers(&self) -> Option<Layers> {
+        let lifted = self.lifted.as_ref()?;
+        Some(Layers {
+            below: lifted.below.0,
+            original: self.before.key,
+            hole: lifted.hole,
+            above: lifted.above.as_ref()?.0,
+            area: lifted.area,
+            thing: match &self.subject {
+                Subject::Text(TextTarget::New { .. }, _) => Thing::NewText,
+                Subject::Text(TextTarget::Existing { index, .. }, _) => Thing::Text(*index),
+                Subject::Picture(_, index) => Thing::Picture(*index),
+            },
+            place: lifted.place,
+        })
     }
+}
+
+/// An area of the page in view space. It is a little larger, because letters can be larger than their font says.
+fn seen(area: &Rect, to_view: &Matrix) -> Rect {
+    if area.x1 < area.x0 {
+        return Rect::EMPTY;
+    }
+    let area = to_view.apply_rect(area);
+    let margin = (0.5 * area.height().min(area.width())).clamp(2.0, 40.0);
+    Rect::new(area.x0 - margin, area.y0 - margin, area.x1 + margin, area.y1 + margin)
 }
 
 fn find_page(entries: &[PageEntry], page: PageId, key: Option<PageKey>) -> Result<usize> {
@@ -253,6 +256,40 @@ fn in_place_of(old: &Matrix, new: &images::Embedded) -> Matrix {
     new.filling([w, h]).then(&Matrix::translate(-w / 2.0, -h / 2.0)).then(&turn)
 }
 
+/// Nobody can see a smaller movement.
+fn is_same_place(a: &Matrix, b: &Matrix) -> bool {
+    let differences = [a.a - b.a, a.b - b.b, a.c - b.c, a.d - b.d, a.e - b.e, a.f - b.f];
+    differences.iter().all(|d| d.abs() < 1e-3)
+}
+
+impl Shared {
+    /// Lifts something off a page. `hole`: where it was, in page space; `None` for something new. `remove` takes it
+    /// away; that is taken back at once.
+    fn lift(
+        &self,
+        doc: &Document,
+        draft: &OpenDraft,
+        hole: Option<Rect>,
+        remove: impl FnOnce(&Document) -> Result<()>,
+    ) -> Option<Lifted> {
+        let flags = LIST_ANNOTS | LIST_WIDGETS;
+        let below = match hole {
+            Some(_) => {
+                let _operation = doc.begin_operation("Draft").ok()?;
+                remove(doc).ok()?;
+                (PageKey::new(), Arc::new(doc.page_list(draft.index, flags, None).ok()?))
+            }
+            None => {
+                let known = self.renderer().cached_list(self.id, draft.before.key);
+                let list = known.or_else(|| doc.page_list(draft.index, flags, None).ok().map(Arc::new));
+                (draft.before.key, list?)
+            }
+        };
+        let hole = seen(&hole.unwrap_or(Rect::EMPTY), &draft.to_view);
+        Some(Lifted { below, hole, above: None, area: Rect::EMPTY, place: Matrix::IDENTITY })
+    }
+}
+
 impl Actor {
     /// Shows a new version of what is being changed.
     pub(crate) fn draft(&mut self, edit: &DraftEdit, number: u64) {
@@ -282,13 +319,15 @@ impl Actor {
         }
         let result = guarded(|| self.apply_draft(&mut draft, edit));
         self.pages.entries[draft.index] = draft.before;
-        if draft.applied {
+        let layers = draft.layers();
+        if draft.applied || layers.is_some() {
             let info = self.doc.page_info(draft.index);
             let entry = &mut self.pages.entries[draft.index];
             entry.change(&info?);
-            if let Some((list, area)) = draft.shortcut.as_mut().and_then(|s| s.drawn.take()) {
-                entry.like = Some(Likeness { key: draft.before.key, area });
-                self.shared.renderer().finish_list(self.shared.id, entry.key, Ok(list));
+            entry.layers = layers;
+            let lists = draft.lifted.iter().flat_map(|l| [Some(&l.below), l.above.as_ref()]).flatten();
+            for (key, list) in lists {
+                self.shared.renderer().finish_list(self.shared.id, *key, Ok(list.clone()));
             }
         }
         self.draft = Some(draft);
@@ -297,56 +336,76 @@ impl Actor {
 
     fn apply_draft(&mut self, draft: &mut OpenDraft, edit: &DraftEdit) -> Result<Draft> {
         let from_view = inverse(&draft.to_view)?;
-        let (doc, model, index) = (&self.doc, &draft.model, draft.index);
-        let (answer, change) = match (&draft.subject, edit) {
+        let (doc, index) = (&self.doc, draft.index);
+        let editor = &mut self.editor;
+        // A failure only means that the page is drawn in the usual way.
+        let mut above = None;
+        let answer = match (&draft.subject, edit) {
             (Subject::Text(_, block), DraftEdit::Text(edit)) => {
+                let model = &draft.model;
                 let (chars, frame) = (edit.chars_for(block), edit.frame_for(block, &from_view));
-                let result = layout(doc, model, block, &chars, &frame, &mut self.editor.fonts)?;
-                let answer = Draft {
+                let result = layout(doc, model, block, &chars, &frame, &mut editor.fonts)?;
+                let whole = draft.is_slow.then(|| layout_whole(doc, model, block, &chars, &frame, &mut editor.fonts));
+                let whole = whole.and_then(Result::ok).map(|whole| whole.change);
+                if draft.lifted.is_none()
+                    && let Some(whole) = &whole
+                {
+                    let nothing = TextChange { runs: Vec::new(), at: None, ..whole.clone() };
+                    let glyphs = whole.remove.iter().map(|&g| model.glyphs[g].quad.bounds());
+                    let hole = glyphs.reduce(|a, b| a.union(&b));
+                    draft.lifted = self.shared.lift(doc, draft, hole, |doc| editor.apply(doc, index, model, &nothing));
+                }
+                let change = &result.change;
+                let operation = if change.remove.is_empty() && change.runs.is_empty() {
+                    None // as before
+                } else {
+                    let operation = doc.begin_operation("Draft")?;
+                    editor.apply(doc, index, model, change)?;
+                    Some(operation)
+                };
+                if let (Some(_), Some(whole)) = (&draft.lifted, &whole) {
+                    let list = editor.text_alone(doc, model, whole, &draft.to_view).ok();
+                    let offset = edit.shape.offset;
+                    above = list.map(|list| (list, whole.bounds, Matrix::translate(offset.x, offset.y)));
+                }
+                draft.applied = operation.map(Operation::leave_open).is_some();
+                Draft {
                     lines: Draft::lines(&result.lines, block.dir, &draft.to_view),
+                    offset: edit.shape.offset,
                     missing: result.missing,
                     substitutes: result.substitutes,
                     ..Draft::default()
-                };
-                if result.change.remove.is_empty() && result.change.runs.is_empty() {
-                    return Ok(answer); // as before
                 }
-                (answer, Some(result.change))
             }
-            _ => (Draft::default(), None),
-        };
-        let editor = &mut self.editor;
-        let place = match edit {
-            DraftEdit::Picture { picture, matrix, .. } => Some((*picture, matrix.then(&from_view))),
-            DraftEdit::Text(_) => None,
-        };
-        // Only a faster way to the same picture: if it does not work out, the page is drawn as usual.
-        draft.shortcut = draft.shortcut.take().and_then(|mut shortcut| {
-            shortcut.prepare(doc, editor, index, model, change.as_ref(), place.map(|p| p.0)).ok()?;
-            Some(shortcut)
-        });
-        let operation = doc.begin_operation("Draft")?;
-        if let Some(change) = &change {
-            editor.apply(doc, index, model, change)?;
-        } else if let Some((picture, place)) = place {
-            editor.place_picture(doc, index, model, picture, &place)?;
-        }
-        draft.shortcut = draft.shortcut.take().and_then(|mut shortcut| {
-            let (above, area) = if let Some(change) = &change {
-                let removed = change.remove.iter().map(|&g| model.glyphs[g].quad.bounds());
-                let area = removed.fold(change.bounds, |area, glyph| area.union(&glyph));
-                (editor.text_alone(doc, model, change, &draft.to_view).ok()?, area)
-            } else {
-                let (picture, place) = place?;
+            (Subject::Picture(..), DraftEdit::Picture { picture, matrix, .. }) => {
+                let model = &draft.model;
                 let unit = Rect::new(0.0, 0.0, 1.0, 1.0);
-                let area = place.apply_rect(&unit).union(&model.images[picture].matrix.apply_rect(&unit));
-                (editor.picture_alone(doc, model, picture, &place, &draft.to_view).ok()?, area)
-            };
-            shortcut.show(&above, draft.to_view.apply_rect(&area));
-            Some(shortcut)
-        });
-        operation.leave_open();
-        draft.applied = true;
+                let (old, new) = (model.images[*picture].matrix, matrix.then(&from_view));
+                if draft.is_slow && draft.lifted.is_none() {
+                    let hole = Some(old.apply_rect(&unit));
+                    draft.lifted =
+                        self.shared.lift(doc, draft, hole, |doc| editor.remove_picture(doc, index, model, *picture));
+                }
+                if !is_same_place(&old, &new) {
+                    let operation = doc.begin_operation("Draft")?;
+                    editor.place_picture(doc, index, model, *picture, &new)?;
+                    operation.leave_open();
+                    draft.applied = true;
+                }
+                if draft.lifted.is_some() {
+                    let list = editor.picture_alone(doc, model, *picture, &new, &draft.to_view).ok();
+                    above = list.map(|list| (list, new.apply_rect(&unit), *matrix));
+                }
+                Draft::default()
+            }
+            _ => Draft::default(),
+        };
+        if let Some(lifted) = &mut draft.lifted {
+            lifted.above = above.map(|(list, area, place)| {
+                (lifted.area, lifted.place) = (seen(&area, &draft.to_view), place);
+                (PageKey::new(), Arc::new(list))
+            });
+        }
         Ok(answer)
     }
 
@@ -360,7 +419,12 @@ impl Actor {
         let index = find_page(&self.pages.entries, page, key)?;
         let to_view = self.doc.page_info(index)?.to_view;
         let from_view = inverse(&to_view)?;
+        let start = Instant::now();
         let model = read_page(&self.doc, index)?;
+        let before = self.pages.entries[index];
+        let list = self.shared.renderer().cached_list(self.shared.id, before.key);
+        let is_heavy = list.is_some_and(|list| PageWeight::of(list.stats()) != PageWeight::Light);
+        let is_slow = is_heavy || start.elapsed() > SLOW;
         let subject = match edit {
             DraftEdit::Picture { key, picture, .. } if *picture < model.images.len() => {
                 Subject::Picture(*key, *picture)
@@ -386,14 +450,7 @@ impl Actor {
                 Subject::Text(edit.target.clone(), Box::new(block))
             }
         };
-        let before = self.pages.entries[index];
-        let whole = self.shared.renderer().cached_list(self.shared.id, before.key);
-        let shortcut = whole.filter(|list| PageWeight::of(list.stats()) == PageWeight::Vector).map(|whole| Shortcut {
-            whole,
-            rest: None,
-            drawn: None,
-        });
-        Ok(OpenDraft { page, subject, index, before, model, to_view, applied: false, shortcut })
+        Ok(OpenDraft { page, subject, index, before, model, to_view, applied: false, is_slow, lifted: None })
     }
 
     /// Ends editing: the last version becomes a step of the history or is taken back.
@@ -403,7 +460,7 @@ impl Actor {
         let is_kept = draft.applied && keep && self.doc.end_operation().is_ok();
         if is_kept && self.doc.undo_state().is_ok_and(|(position, _)| position > self.steps_done()) {
             // From now on the page is shown as it really is.
-            if self.pages.entries[draft.index].like.is_some()
+            if self.pages.entries[draft.index].layers.is_some()
                 && let Ok(info) = self.doc.page_info(draft.index)
             {
                 self.pages.entries[draft.index].change(&info);

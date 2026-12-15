@@ -300,10 +300,11 @@ impl Document {
         check(unsafe {
             ffi::kk_page_list(ctx(), self.raw(), index as i32, flags, cookie_ptr(cookie), &mut raw, &mut stats)
         })?;
-        DisplayList::new(raw, stats)
+        DisplayList::new(raw, stats, false)
     }
 
     /// Interprets operations that are not part of a page. `to_view` leads from their coordinates to view space.
+    /// There is nothing behind them: the pictures of this list are transparent.
     pub fn content_list(&self, content: &[u8], resources: &Obj, to_view: &Matrix) -> Result<DisplayList> {
         let mut raw = null_mut();
         let mut stats = ListStats::default();
@@ -311,7 +312,7 @@ impl Document {
         check(unsafe {
             ffi::kk_content_list(ctx(), self.raw(), data, len, resources.raw(), to_view, &mut raw, &mut stats)
         })?;
-        DisplayList::new(raw, stats)
+        DisplayList::new(raw, stats, true)
     }
 
     pub fn page_text(&self, index: usize, cookie: Option<&Cookie>) -> Result<PageText> {
@@ -654,41 +655,34 @@ pub fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: i32) -> Result<
 
 /// A page turned into drawing commands; independent of the document it came from.
 pub struct DisplayList {
-    /// Drawn one above the other.
-    layers: Vec<Arc<Layer>>,
+    raw: NonNull<ffi::fz_display_list>,
     stats: ListStats,
+    /// There is no paper below.
+    is_clear: bool,
 }
 
-struct Layer(NonNull<ffi::fz_display_list>);
+// The list is never modified after creation.
+unsafe impl Send for DisplayList {}
+unsafe impl Sync for DisplayList {}
 
-// A list is never modified after creation.
-unsafe impl Send for Layer {}
-unsafe impl Sync for Layer {}
-
-impl Drop for Layer {
+impl Drop for DisplayList {
     fn drop(&mut self) {
-        unsafe { ffi::kk_drop_list(ctx(), self.0.as_ptr()) }
+        unsafe { ffi::kk_drop_list(ctx(), self.raw.as_ptr()) }
     }
 }
 
 impl DisplayList {
-    fn new(raw: *mut ffi::fz_display_list, stats: ListStats) -> Result<Self> {
+    fn new(raw: *mut ffi::fz_display_list, stats: ListStats, is_clear: bool) -> Result<Self> {
         let raw = NonNull::new(raw).ok_or_else(|| Error::new("no display list"))?;
-        Ok(Self { layers: vec![Arc::new(Layer(raw))], stats })
-    }
-
-    /// The same page with something more above it.
-    pub fn covered_by(&self, above: &DisplayList) -> DisplayList {
-        let layers = self.layers.iter().chain(&above.layers).cloned().collect();
-        // The memory of the page itself is counted there already.
-        Self { layers, stats: ListStats { memory: above.stats.memory, ..self.stats } }
+        Ok(Self { raw, stats, is_clear })
     }
 
     pub fn stats(&self) -> &ListStats {
         &self.stats
     }
 
-    /// Draws the pixel rectangle at (`x`, `y`) of the page transformed by `matrix` into RGBA pixels.
+    /// Draws the pixel rectangle at (`x`, `y`) of the page transformed by `matrix` into RGBA pixels, which are
+    /// premultiplied with their opacity.
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -704,12 +698,11 @@ impl DisplayList {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let layers: Vec<_> = self.layers.iter().map(|l| l.0.as_ptr()).collect();
         check(unsafe {
             ffi::kk_render(
                 ctx(),
-                layers.as_ptr(),
-                layers.len() as i32,
+                self.raw.as_ptr(),
+                i32::from(self.is_clear),
                 matrix,
                 x,
                 y,
