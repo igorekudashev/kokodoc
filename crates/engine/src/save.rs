@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use koko_mupdf::{Document, Encryption, Error, Result, SaveOptions, SaveProgress};
 
 use crate::actor::Actor;
+use crate::attachments::{self, FileChoice};
 use crate::content::Editor;
+use crate::drafts::OUTDATED;
 use crate::edits::{WRONG_PASSWORD, io_message};
 use crate::pages::PageId;
 use crate::readers::{Contents, Source};
@@ -56,10 +58,16 @@ impl Drop for TempFile {
 }
 
 /// An independent copy of a document with all its changes.
-struct Snapshot {
+pub(crate) struct Snapshot {
     doc: Document,
     /// Large changes, read by `doc`.
     _changes: TempFile,
+}
+
+impl Snapshot {
+    pub fn document(&self) -> &Document {
+        &self.doc
+    }
 }
 
 /// Settings for complete files: without unused objects, compressed, protected like the original.
@@ -133,7 +141,8 @@ impl Actor {
         }
     }
 
-    fn snapshot(&self, near: &Path, progress: &SaveProgress) -> Result<Snapshot> {
+    /// `near`: changes that are too large for memory go to a file next to this one.
+    pub(crate) fn snapshot(&self, near: &Path, progress: &SaveProgress) -> Result<Snapshot> {
         let spare = TempFile::near(near);
         if let Some(base) = self.base.as_ref().filter(|_| !self.is_modified()) {
             return Ok(Snapshot { doc: base.open()?, _changes: spare });
@@ -199,6 +208,29 @@ impl Actor {
         }
     }
 
+    /// Writes an attached file to disk.
+    pub(crate) fn save_file(&mut self, file: &FileChoice, target: PathBuf) {
+        let result = (|| {
+            let contents = match file {
+                FileChoice::Listed(key) => attachments::listed(&self.doc, key)?,
+                FileChoice::OnPage(page, index) => {
+                    let page = self.pages.index_of_id(*page).ok_or_else(|| Error::new(OUTDATED))?;
+                    attachments::pinned(&self.doc.page_object(page)?, *index)?
+                }
+            };
+            let size = contents.get("Params").and_then(|p| p.get("Size")?.as_int()).unwrap_or(0);
+            let progress = self.begin(Action::SaveFile, size.max(0) as u64);
+            let temp = TempFile::near(&target);
+            contents.write_stream(temp.path(), &progress)?;
+            temp.replace(&target)
+        })();
+        self.shared.update(|s| s.busy = None);
+        match result {
+            Ok(()) => self.shared.notify(Notice::FileSaved(target)),
+            Err(e) => self.fail(Action::SaveFile, e),
+        }
+    }
+
     /// A file was written, or could not be.
     pub(crate) fn written(&mut self, action: Action, target: PathBuf, result: Result<()>) {
         self.writing = false;
@@ -239,6 +271,7 @@ impl Actor {
             s.outline = outline;
         });
         self.use_file(&info);
+        self.publish_files();
         Ok(())
     }
 }

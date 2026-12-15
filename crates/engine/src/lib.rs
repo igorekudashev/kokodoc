@@ -5,8 +5,11 @@
 //! * `drafts` - changing what is on a page while the user watches;
 //! * [`objects`] - what can be edited on a page, for the interface;
 //! * [`images`] - picture files as contents of a document;
+//! * [`attachments`] - files attached to a document;
+//! * [`forms`], `fieldlook` - fields that the reader fills in, and how their contents are drawn;
 //! * [`render`] - worker threads that draw pages;
 //! * [`readers`] - extra copies of the file for parallel reading;
+//! * [`print`], [`printer`] - printing in the background;
 //! * [`limits`] - sizes of the caches;
 //! * [`pages`] - the list of pages and their identity;
 //! * [`batch`] - reading many pages on several threads;
@@ -14,14 +17,19 @@
 //! * [`content`] - understanding and changing what is on a page.
 
 mod actor;
+pub mod attachments;
 pub mod batch;
 pub mod content;
 mod drafts;
 pub mod edits;
+mod fieldlook;
+pub mod forms;
 pub mod images;
 pub mod limits;
 pub mod objects;
 pub mod pages;
+pub mod print;
+pub mod printer;
 pub mod readers;
 pub mod render;
 mod save;

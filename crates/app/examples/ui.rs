@@ -23,6 +23,7 @@
 //! memory                      print the memory used by the program
 //! hits                        print the number of search results
 //! answer FILE...              the next file dialog answers with these files instead of appearing
+//! print-to FILE               print jobs go to this file; scripts never use a real printer
 //! drop FILE... 100 200        files are dropped at this place; `hover` only holds them there
 //! status                      print what the program knows about the document
 //! quit                        close the window like with its cross; prints whether the program agrees
@@ -67,6 +68,8 @@ fn main() {
         .allow_missing_glyphs()
         .wgpu()
         .build_eframe(|cc| App::new(&cc.egui_ctx, Vec::new(), Settings::in_memory()));
+    let unexpected = std::env::temp_dir().join("koko-pdf-unexpected-print.pdf");
+    harness.state_mut().prepare_print_output(unexpected);
     let mut last = Duration::ZERO;
     let mut held = Modifiers::NONE;
     for line in script.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -98,6 +101,9 @@ fn main() {
                     }
                 }
                 harness.run_steps(2);
+            }
+            ["print-to", file] => {
+                harness.state_mut().prepare_print_output(std::path::absolute(file).unwrap());
             }
             ["quit"] => {
                 let viewport = harness.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default();

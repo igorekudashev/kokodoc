@@ -6,12 +6,13 @@ use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use koko_engine::pages::{PageKey, PageTable};
+use koko_engine::pages::{PageId, PageKey, PageTable};
 use koko_engine::pdf::{Point, Quad};
 use koko_engine::render::{Renderer, TileId};
 use koko_engine::session::{Session, Status};
 
 use crate::edit::EditMode;
+use crate::fields::{Fields, ShownPage};
 use crate::layout::{Column, GAP};
 use crate::scroll::{Axis, BAR};
 use crate::selection::{self, Caret, Selection};
@@ -38,6 +39,8 @@ pub enum ZoomMode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewAction {
     OpenUrl(String),
+    /// A paper clip was clicked: page, position of the note on it and name of the file.
+    SaveFile(PageId, usize, String),
     /// The user pressed the mouse button in the view: keys belong to it from now on.
     Pressed,
 }
@@ -57,6 +60,8 @@ pub struct PageView {
     sharp_zoom: f32,
     zoom_since: f64,
     selection: Option<Selection>,
+    /// Form fields on the pages.
+    pub fields: Fields,
     /// Last scrolling direction: pages ahead are prepared first.
     forward: bool,
 }
@@ -76,6 +81,7 @@ impl Default for PageView {
             sharp_zoom: 0.0,
             zoom_since: 0.0,
             selection: None,
+            fields: Fields::default(),
             forward: true,
         }
     }
@@ -402,7 +408,22 @@ impl PageView {
         self.decorate(&painter, session, visible.clone(), highlights);
         match edit {
             Some(edit) => edit.show(ui, &painter, &response, self, session, status),
-            None => self.pointer(ui, &response, session, actions),
+            None => {
+                let page = |page: usize| {
+                    let entry = &self.pages.entries[page];
+                    ShownPage { id: entry.id, key: entry.key, rect: self.page_rect(page) }
+                };
+                let pages: Vec<ShownPage> = visible.clone().map(page).collect();
+                let outcome = self.fields.show(ui, &painter, &response, &pages, self.zoom, session);
+                if let Some((page, area)) = outcome.reveal
+                    && let Some(page) = self.pages.index_of_id(page)
+                {
+                    self.reveal(page, &area);
+                }
+                if !outcome.pointer_taken {
+                    self.pointer(ui, &response, session, actions);
+                }
+            }
         }
 
         let label = self.y.is_dragged().then(|| format!("{} / {}", self.current_page() + 1, self.column.len()));
@@ -556,6 +577,14 @@ impl PageView {
         let Some(details) = session.page_details(self.pages.entries[page].key) else { return };
         let text = &details.text;
 
+        if let Some(file) = details.files.iter().find(|f| f.rect.contains(point)) {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            response.clone().on_hover_text_at_pointer(format!("{}\nЩёлкните, чтобы сохранить", file.name));
+            if response.clicked() {
+                actions.push(ViewAction::SaveFile(self.pages.entries[page].id, file.index, file.name.clone()));
+            }
+            return;
+        }
         let link = details.links.iter().find(|l| l.rect.contains(point));
         let under = selection::char_under(text, point);
         if response.hovered() {

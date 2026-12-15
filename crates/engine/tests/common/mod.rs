@@ -167,8 +167,14 @@ impl Opened {
     }
 
     pub fn draw(&self, page: usize) -> Vec<u8> {
+        self.draw_scaled(page, 0.25)
+    }
+
+    /// `scale` is in pixels per point; the pixels are RGBA.
+    pub fn draw_scaled(&self, page: usize, scale: f32) -> Vec<u8> {
         let entry = self.session.status().pages.entries[page];
-        let id = TileId::new(entry.key, 0.25, 0, 0, entry.width as u32 / 4, entry.height as u32 / 4);
+        let size = [entry.width, entry.height].map(|s| (s * scale) as u32);
+        let id = TileId::new(entry.key, scale, 0, 0, size[0], size[1]);
         self.renderer.set_wanted(self.session.shared(), vec![id]);
         let start = Instant::now();
         loop {

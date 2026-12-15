@@ -10,6 +10,7 @@ use eframe::egui::{
 /// Characters of "Segoe MDL2 Assets", the icon font that comes with Windows 10 and 11.
 pub mod icon {
     pub const OPEN: &str = "\u{E8E5}";
+    pub const PRINT: &str = "\u{E749}";
     pub const SAVE: &str = "\u{E74E}";
     pub const UNDO: &str = "\u{E7A7}";
     pub const REDO: &str = "\u{E7A6}";
@@ -40,6 +41,7 @@ pub mod icon {
     pub const JOIN: &str = "\u{E89A}";
     pub const EDIT: &str = "\u{E70F}";
     pub const TEXT: &str = "\u{E97E}";
+    pub const CLIP: &str = "\u{E723}";
     pub const PICTURE: &str = "\u{EB9F}";
     pub const BOLD: &str = "\u{E8DD}";
     pub const ITALIC: &str = "\u{E8DB}";
@@ -230,6 +232,17 @@ pub fn icon_text(ui: &Ui, icon: &str, text: &str) -> egui::text::LayoutJob {
     job.append(icon, 0.0, format(icon_font(body.size + 1.0)));
     job.append(text, 8.0, format(body));
     job
+}
+
+/// Makes fields, round and square boxes stand out on the plain background of a window.
+pub fn form_style(ui: &mut Ui) {
+    let line = if ui.visuals().dark_mode { Color32::from_gray(96) } else { Color32::from_gray(168) };
+    ui.spacing_mut().icon_width = 16.0;
+    let widgets = &mut ui.visuals_mut().widgets;
+    for state in [&mut widgets.inactive, &mut widgets.hovered] {
+        state.bg_stroke = Stroke::new(1.0, line);
+        state.bg_fill = Color32::TRANSPARENT;
+    }
 }
 
 /// Field for one line of text.

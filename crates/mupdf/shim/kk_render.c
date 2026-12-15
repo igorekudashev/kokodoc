@@ -159,6 +159,9 @@ int kk_page_list(fz_context *ctx, pdf_document *doc, int index, int flags, fz_co
 
 	fz_try(ctx)
 	{
+		/* Looks that MuPDF has made up for fields without one; they may show an old value by now. */
+		if (doc->journal && doc->local_xref)
+			pdf_drop_local_xref_and_resources(ctx, doc);
 		page = pdf_load_page(ctx, doc, index);
 		list = fz_new_display_list(ctx, pdf_bound_page(ctx, page, FZ_CROP_BOX));
 		dev = fz_new_list_device(ctx, list);

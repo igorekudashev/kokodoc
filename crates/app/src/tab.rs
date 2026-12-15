@@ -85,6 +85,17 @@ impl Tab {
         if status.modified { format!("{name} •") } else { name }
     }
 
+    /// A text or a form field has been changed, but the document does not know it yet.
+    pub fn has_typed(&self) -> bool {
+        self.edit.has_changes() || self.view.fields.has_changes()
+    }
+
+    /// Gives what was typed so far to the document.
+    pub fn finish_typing(&mut self) {
+        self.edit.finish(&self.session);
+        self.view.fields.finish(&self.session);
+    }
+
     /// Where new pictures appear: the middle of what can be seen.
     pub fn middle(&self, status: &Status) -> (PageId, Option<Point>) {
         let center = self.view.center();

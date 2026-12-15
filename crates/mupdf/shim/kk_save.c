@@ -90,6 +90,36 @@ static void kk_writer_run(fz_context *ctx, kk_writer *w, pdf_document *doc, cons
 		fz_rethrow(ctx);
 }
 
+/* Writes the decoded contents of a stream object to a new file. */
+int kk_write_stream(fz_context *ctx, pdf_obj *obj, const wchar_t *path, kk_save_progress *progress)
+{
+	kk_writer w = { INVALID_HANDLE_VALUE, NULL, 0, progress, 0 };
+	fz_stream *stm = NULL;
+	unsigned char *block = NULL;
+
+	fz_var(stm);
+	fz_var(block);
+	fz_try(ctx)
+	{
+		size_t n;
+		stm = pdf_open_stream(ctx, obj);
+		block = fz_malloc(ctx, KK_WRITE_BUFFER);
+		kk_writer_open(ctx, &w, path, CREATE_ALWAYS);
+		while ((n = fz_read(ctx, stm, block, KK_WRITE_BUFFER)) > 0)
+			kk_writer_write(ctx, &w, block, n);
+	}
+	fz_always(ctx)
+	{
+		if (w.file != INVALID_HANDLE_VALUE)
+			CloseHandle(w.file);
+		fz_free(ctx, block);
+		fz_drop_stream(ctx, stm);
+	}
+	fz_catch(ctx)
+		return kk_fail(ctx);
+	return KK_OK;
+}
+
 /* ---- complete files ---- */
 
 typedef struct
@@ -165,6 +195,7 @@ typedef struct
 {
 	kk_saved_object *list; /* sorted by object number */
 	int len;
+	int table; /* size of the object table that the last save has written */
 } kk_disk_state;
 
 kk_disk_state *kk_new_disk_state(void)
@@ -273,6 +304,23 @@ static int count_candidates(pdf_document *doc, const kk_disk_state *disk, int le
 }
 
 /*
+ * Objects that were made and taken back again leave empty places at the end of the object table. They must not
+ * count: the size that goes into the file is one more than the number of the last object.
+ */
+static void trim_table(pdf_document *doc, const kk_disk_state *disk)
+{
+	pdf_xref *top = &doc->xref_sections[0];
+	int i, len = disk->table;
+	if (doc->num_incremental_sections != 1 || !top->subsec || top->subsec->next || top->subsec->start)
+		return;
+	for (i = 1; i < doc->num_xref_sections; i++)
+		len = fz_maxi(len, doc->xref_sections[i].num_objects);
+	while (top->num_objects > len && top->subsec->table[top->num_objects - 1].type == 0)
+		top->num_objects--;
+	top->subsec->len = top->num_objects;
+}
+
+/*
  * Writes everything that differs from the file on disk to the end of that file (`path`), to memory
  * (`memory`) or to a new file of its own (`path` with `separate`). In the last two cases the document's own
  * state stays untouched. `written` receives the number of bytes: 0 when there was nothing to save.
@@ -305,6 +353,7 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 		/* Nothing below may be recorded in the undo history. */
 		doc->journal = NULL;
 
+		trim_table(doc, disk);
 		old_len = pdf_xref_len(ctx, doc);
 		n = count_candidates(doc, disk, old_len);
 		changes = kk_malloc(ctx, n * sizeof *changes);
@@ -351,6 +400,8 @@ int kk_save_changes(fz_context *ctx, pdf_document *doc, kk_disk_state *disk, con
 			opts.do_compress = opts.do_compress_images = opts.do_compress_fonts = 1;
 			opts.dont_regenerate_id = 1;
 			kk_writer_run(ctx, &w, doc, &opts);
+			if (!memory && !separate)
+				disk->table = doc->xref_sections[0].num_objects;
 			*written = w.pos - old_size;
 			if (memory)
 				kk_bytes_from_buffer(ctx, memory, w.memory);

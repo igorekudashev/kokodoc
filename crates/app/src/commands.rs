@@ -1,5 +1,6 @@
 //! Everything the user can ask for, whether with a button, a key or a menu.
 
+use koko_engine::attachments::FileChoice;
 use koko_engine::pages::PageId;
 
 /// Page commands concern the pages chosen in the side panel, or the page on screen if none are chosen.
@@ -10,6 +11,7 @@ pub enum UiCommand {
     Join,
     Save,
     SaveAs,
+    Print,
     Undo,
     Redo,
     Find,
@@ -28,4 +30,10 @@ pub enum UiCommand {
     Edit,
     AddPicture,
     ReplacePicture,
+    /// Attach files to the document.
+    AttachFiles,
+    /// Write an attached file to disk; its name is proposed.
+    SaveFile(FileChoice, String),
+    /// Remove an attached file, named by its key.
+    DetachFile(Vec<u8>),
 }

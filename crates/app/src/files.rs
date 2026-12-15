@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{Context, Pos2, pos2};
+use koko_engine::attachments::FileChoice;
 use koko_engine::pages::{PageId, PageKey};
 use koko_engine::pdf::Point;
 
@@ -36,6 +37,13 @@ pub enum Purpose {
     Extract {
         tab: u64,
         pages: Vec<PageId>,
+    },
+    Attach {
+        tab: u64,
+    },
+    SaveFile {
+        tab: u64,
+        file: FileChoice,
     },
 }
 
@@ -109,6 +117,8 @@ impl Dialogs {
             Purpose::Extract { .. } => {
                 dialog.set_title("Сохранить выбранные страницы в новый файл").add_filter("Документ PDF", pdf)
             }
+            Purpose::Attach { .. } => dialog.set_title("Прикрепить файлы к документу"),
+            Purpose::SaveFile { .. } => dialog.set_title("Сохранить прикреплённый файл"),
         };
         let (results, wake) = (self.results.clone(), self.wake.clone());
         std::thread::spawn(move || {
@@ -116,6 +126,7 @@ impl Dialogs {
                 Purpose::SaveAs { .. } | Purpose::Extract { .. } => {
                     dialog.save_file().map(with_pdf_extension).into_iter().collect()
                 }
+                Purpose::SaveFile { .. } => dialog.save_file().into_iter().collect(),
                 Purpose::Picture { .. } => dialog.pick_file().into_iter().collect(),
                 _ => dialog.pick_files().unwrap_or_default(),
             };

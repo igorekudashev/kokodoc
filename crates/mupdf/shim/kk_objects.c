@@ -101,6 +101,12 @@ int kk_obj_string(fz_context *ctx, pdf_obj *obj, const char **out, size_t *len)
 	KK_RUN(ctx, *out = pdf_to_string(ctx, obj, len));
 }
 
+/* A string as UTF-8, whatever encoding it has in the file; borrowed from the object. */
+int kk_obj_text(fz_context *ctx, pdf_obj *obj, const char **out)
+{
+	KK_RUN(ctx, *out = pdf_to_text_string(ctx, obj));
+}
+
 int kk_array_len(fz_context *ctx, pdf_obj *obj, int *out)
 {
 	KK_RUN(ctx, *out = pdf_array_len(ctx, obj));

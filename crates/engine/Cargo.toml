@@ -13,3 +13,9 @@ name = "koko_engine"
 koko-mupdf = { path = "../mupdf" }
 png = "0.18"
 image-webp = "0.2"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Printing",
+    "Win32_Storage_Xps",
+] }

@@ -45,6 +45,7 @@ impl Question {
         let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(20.0);
         let modal = egui::Modal::new(egui::Id::unique("question")).frame(frame).show(ctx, |ui| {
             ui.set_width(430.0);
+            theme::form_style(ui);
             match self {
                 Self::OpenUrl(url) => {
                     title(ui, "Открыть ссылку в браузере?");

@@ -4,9 +4,11 @@
 pub mod app;
 pub mod commands;
 pub mod edit;
+mod fields;
 pub mod files;
 pub mod layout;
 pub mod messages;
+mod printing;
 pub mod questions;
 pub mod scroll;
 pub mod selection;

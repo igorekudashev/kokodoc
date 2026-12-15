@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use koko_mupdf::{Document, Error, Obj, Result};
 
-use crate::drafts::PictureEdit;
-use crate::images;
+use crate::content::FontBook;
+use crate::drafts::{OUTDATED, PictureEdit};
+use crate::forms::{self, FieldValue};
 use crate::pages::{PageEntry, PageId, PageKey};
 use crate::readers::{Contents, Source};
 use crate::session::Action;
+use crate::{attachments, images};
 
 /// A PDF or a picture that becomes part of the document.
 #[derive(Clone, Debug)]
@@ -28,11 +30,24 @@ pub struct Insertion {
 
 pub(crate) enum Edit {
     Delete(Vec<PageId>),
-    Move { pages: Vec<PageId>, before: Option<PageId> },
-    Rotate { pages: Vec<PageId>, quarters: i32 },
-    Blank { before: Option<PageId> },
+    Move {
+        pages: Vec<PageId>,
+        before: Option<PageId>,
+    },
+    Rotate {
+        pages: Vec<PageId>,
+        quarters: i32,
+    },
+    Blank {
+        before: Option<PageId>,
+    },
     Files(Insertion),
     Picture(PageId, PictureEdit),
+    /// Page, number of a form field (see [`crate::forms::Field::index`]) and its new contents.
+    Fill(PageId, usize, FieldValue),
+    Attach(Vec<PathBuf>),
+    /// The key of an attached file.
+    Detach(Vec<u8>),
 }
 
 impl Edit {
@@ -43,6 +58,9 @@ impl Edit {
             Self::Rotate { .. } => Action::RotatePages,
             Self::Blank { .. } | Self::Files(_) => Action::InsertPages,
             Self::Picture(_, edit) => edit.action(),
+            Self::Fill(..) => Action::FillForm,
+            Self::Attach(_) => Action::AttachFiles,
+            Self::Detach(_) => Action::DetachFile,
         }
     }
 }
@@ -125,6 +143,22 @@ pub(crate) fn rotate(doc: &Document, entries: &mut [PageEntry], pages: &[PageId]
     }
     for index in indices {
         entries[index].change(&doc.page_info(index)?);
+    }
+    Ok(())
+}
+
+/// Changes the contents of a form field, which can be visible on several pages.
+pub(crate) fn fill(
+    doc: &Document,
+    fonts: &mut FontBook,
+    entries: &mut [PageEntry],
+    page: PageId,
+    field: usize,
+    value: &FieldValue,
+) -> Result<()> {
+    let page = entries.iter().position(|e| e.id == page).ok_or_else(|| Error::new(OUTDATED))?;
+    for changed in forms::fill(doc, fonts, page, field, value)? {
+        entries[changed].change(&doc.page_info(changed)?);
     }
     Ok(())
 }
@@ -226,6 +260,7 @@ fn insert_pdf(doc: &Document, entries: &mut Vec<PageEntry>, at: usize, new: &New
     let base = if in_memory { None } else { doc.attach_file(&new.path, true)? };
     let title = new.path.file_stem().unwrap_or_default().to_string_lossy();
     doc.copy_pages(at, &from, base, &(0..count).collect::<Vec<_>>(), &title)?;
+    attachments::copy_all(doc, &from)?;
     let pages: Vec<PageEntry> = doc.page_infos(at, count)?.iter().map(PageEntry::new).collect();
     let added = Added {
         source,

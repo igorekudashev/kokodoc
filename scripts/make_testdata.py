@@ -316,6 +316,62 @@ def make_special():
     page.Resources.Properties = pikepdf.Dictionary(A=layers[0], B=layers[1])
     pdf.Root.OCProperties = pikepdf.Dictionary(OCGs=layers, D=pikepdf.Dictionary(Order=layers, OFF=[layers[1]]))
     pdf.save(out / 'layers.pdf')
+    make_form(out / 'form.pdf')
+
+
+def make_form(path):
+    """Fields of all kinds on two pages, an attached file and a paper clip."""
+    Name, Dict, Array = pikepdf.Name, pikepdf.Dictionary, pikepdf.Array
+    pdf = pikepdf.new()
+    labels = ['Name', 'Notes', 'Code', 'I agree', 'Size:   S          M          L', 'City', 'Days', 'Colour', 'Password']
+    heights = [740, 690, 600, 560, 530, 490, 450, 370, 330]
+    text = ' '.join(f'1 0 0 1 72 {y} Tm ({label}) Tj' for label, y in zip(labels, heights))
+    page = text_page(pdf, 'Application form', f'BT /F1 12 Tf {text} ET')
+    page.Contents = pdf.make_stream(page.Contents.read_bytes().replace(b'72 760 Td', b'72 790 Td'))
+    second = text_page(pdf, 'Second page')
+    for p in (page, second):
+        p.Annots = pdf.make_indirect(Array())
+    look = Dict(BC=[0.4, 0.5, 0.7], BG=[0.97, 0.98, 1])
+    da = b'/Helv 0 Tf 0 0 0.5 rg'
+
+    def box(on, rect, **more):
+        widget = pdf.make_indirect(Dict(Type=Name.Annot, Subtype=Name.Widget, Rect=rect, F=4, P=on.obj, MK=look, **more))
+        on.Annots.append(widget)
+        return widget
+
+    def states(on, shape):
+        def look(content):
+            return pdf.make_stream(content, Type=Name.XObject, Subtype=Name.Form, BBox=[0, 0, 14, 14])
+        frame = b'0.4 0.5 0.7 RG 0.5 0.5 13 13 re S '
+        return Dict(N=Dict({'/' + on: look(frame + shape), '/Off': look(frame)}))
+
+    tick = b'0 0 0.5 RG 2 w 3 7 m 6 4 l 11 11 l S'
+    fields = []
+    person = pdf.make_indirect(Dict(FT=Name.Tx, T='person', TU='Name and surname', DA=da, Kids=Array()))
+    for on, rect in ((page, [170, 735, 420, 753]), (second, [72, 700, 322, 718])):
+        person.Kids.append(box(on, rect, Parent=person))
+    fields.append(person)
+    fields.append(box(page, [170, 630, 420, 720], FT=Name.Tx, T='notes', Ff=1 << 12, DA=b'/Helv 11 Tf 0 g'))
+    fields.append(box(page, [170, 595, 320, 613], FT=Name.Tx, T='code', Ff=1 << 24, MaxLen=8, DA=da))
+    fields.append(box(page, [170, 556, 184, 570], FT=Name.Btn, T='agree', AS=Name.Off, AP=states('Yes', tick)))
+    size = pdf.make_indirect(Dict(FT=Name.Btn, T='size', Ff=(1 << 15) | (1 << 14), Kids=Array()))
+    for number, state in enumerate('SML'):
+        x = 130 + 45 * number
+        size.Kids.append(box(page, [x, 527, x + 14, 541], Parent=size, AS=Name.Off, AP=states(state, tick)))
+    fields.append(size)
+    cities = [['msk', 'Москва'], ['spb', 'Санкт-Петербург'], ['kzn', 'Казань']]
+    fields.append(box(page, [170, 485, 320, 503], FT=Name.Ch, T='city', Ff=1 << 17, Opt=cities, DA=da))
+    days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+    fields.append(box(page, [170, 400, 320, 462], FT=Name.Ch, T='days', Ff=1 << 21, Opt=days, DA=b'/Helv 11 Tf 0 g'))
+    fields.append(box(page, [170, 365, 320, 383], FT=Name.Ch, T='colour', Ff=3 << 17, Opt=['red', 'green'], DA=da))
+    fields.append(box(page, [170, 325, 320, 343], FT=Name.Tx, T='password', Ff=1 << 13, DA=da))
+    helvetica = Dict(Type=Name.Font, Subtype=Name.Type1, BaseFont=Name.Helvetica, Encoding=Name.WinAnsiEncoding)
+    pdf.Root.AcroForm = pdf.make_indirect(Dict(Fields=fields, DA=b'/Helv 0 Tf 0 g', DR=Dict(Font=Dict(Helv=helvetica))))
+    pdf.attachments['readme.txt'] = b'An attached file.'
+    spec = pikepdf.AttachedFileSpec(pdf, b'A file on a page.', filename='clip.txt')
+    page.Annots.append(pdf.make_indirect(Dict(Type=Name.Annot, Subtype=Name.FileAttachment, Rect=[500, 780, 514, 800],
+                                              F=4, FS=spec.obj, Name=Name.Paperclip)))
+    pdf.save(path)
 
 
 MAKERS = {'real': make_real, 'special': make_special, 'book': make_book, 'scans': make_scans, 'formats': make_formats,

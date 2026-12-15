@@ -1,4 +1,4 @@
-//! The panel on the left: page thumbnails, table of contents, search results.
+//! The panel on the left: page thumbnails, table of contents, search results, attached files.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Key, Label, Modifiers, PointerButton, Pos2, Rect, Response, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use koko_engine::attachments::FileChoice;
 use koko_engine::pages::{PageId, PageTable};
 use koko_engine::pdf::OutlineItem;
 use koko_engine::render::{Renderer, TileId};
@@ -25,6 +26,7 @@ pub enum Panel {
     Pages,
     Contents,
     Search,
+    Files,
 }
 
 /// Page thumbnails in a grid that adapts to the width of the panel.
@@ -544,6 +546,60 @@ pub fn search_results(
         }
     });
     clicked
+}
+
+/// Files attached to the document.
+pub fn attached_files(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
+    let enabled = status.busy.is_none();
+    egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+        let text = theme::icon_text(ui, icon::ADD, "Прикрепить файл…");
+        if ui.add_enabled(enabled, egui::Button::new(text)).clicked() {
+            commands.push(UiCommand::AttachFiles);
+        }
+    });
+    if status.files.is_empty() {
+        return empty_note(ui, "Прикреплённых файлов нет");
+    }
+    const HEIGHT: f32 = 44.0;
+    ScrollArea::vertical().auto_shrink(false).show_rows(ui, HEIGHT, status.files.len(), |ui, range| {
+        for file in &status.files[range] {
+            let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+            let painter = ui.painter_at(rect);
+            if ui.rect_contains_pointer(rect) {
+                painter.rect_filled(rect.shrink2(vec2(4.0, 0.0)), 5.0, ui.visuals().widgets.hovered.weak_bg_fill);
+            }
+            let buttons = Rect::from_min_max(pos2(rect.right() - 68.0, rect.top()), rect.max);
+            let place = |text: String, font: FontId, color: Color32, y: f32| {
+                let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(buttons.left() - rect.left() - 16.0);
+                painter.galley(rect.left_top() + vec2(14.0, y), ui.painter().layout_job(job), color);
+            };
+            place(file.name.clone(), FontId::proportional(13.0), ui.visuals().text_color(), 5.0);
+            let size = file.size.map(messages::file_size).unwrap_or_default();
+            place(size, FontId::proportional(11.0), theme::weak(ui), 24.0);
+            let hint = if file.description.is_empty() {
+                file.name.clone()
+            } else {
+                format!("{}\n{}", file.name, file.description)
+            };
+            response.on_hover_text(hint);
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(&file.key)
+                    .max_rect(buttons)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row.spacing_mut().item_spacing.x = 2.0;
+            let save = format!("Сохранить на диск: {}", file.name);
+            if theme::icon_button_sized(&mut row, icon::SAVE, &save, enabled, false, 28.0).clicked() {
+                commands.push(UiCommand::SaveFile(FileChoice::Listed(file.key.clone()), file.name.clone()));
+            }
+            let delete = format!("Удалить из документа: {}", file.name);
+            if theme::icon_button_sized(&mut row, icon::DELETE, &delete, enabled, false, 28.0).clicked() {
+                commands.push(UiCommand::DetachFile(file.key.clone()));
+            }
+        }
+    });
 }
 
 fn empty_note(ui: &mut Ui, text: &str) {

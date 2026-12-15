@@ -41,6 +41,7 @@ impl Settings {
                 ("recent", path) => self.recent.push(PathBuf::from(path)),
                 ("panel", "pages") => self.panel = Some(Panel::Pages),
                 ("panel", "contents") => self.panel = Some(Panel::Contents),
+                ("panel", "files") => self.panel = Some(Panel::Files),
                 ("panel", "none") => self.panel = None,
                 ("maximized", value) => self.maximized = value == "true",
                 ("window", size) => {
@@ -58,6 +59,7 @@ impl Settings {
     fn print(&self) -> String {
         let panel = match self.panel {
             Some(Panel::Contents) => "contents",
+            Some(Panel::Files) => "files",
             Some(_) => "pages",
             None => "none",
         };

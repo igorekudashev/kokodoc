@@ -1620,6 +1620,7 @@ dependencies = [
  "image-webp",
  "koko-mupdf",
  "png",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

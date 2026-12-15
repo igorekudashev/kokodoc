@@ -14,11 +14,14 @@ use std::sync::{Arc, Mutex};
 use koko_mupdf::{DocInfo, Document, Error, Matrix, OutlineItem, PageText, Point, Rect, SaveProgress};
 
 use crate::actor::Actor;
+use crate::attachments::{self, Attachment, FileChoice, PageFile};
 use crate::drafts::{DraftEdit, PictureEdit};
 use crate::edits::{Edit, Insertion, NewFile};
+use crate::forms::{self, Field, FieldValue};
 use crate::images::PictureSource;
 use crate::objects::{Draft, Grouping, PageObjects, TextEdit};
 use crate::pages::{FileId, PageId, PageKey, PageSource, PageTable};
+use crate::print::{PrintJob, PrintProgress};
 use crate::readers::Readers;
 use crate::render::Renderer;
 use crate::search::TextIndex;
@@ -47,9 +50,22 @@ pub enum Action {
     AddPicture,
     ChangePicture,
     DeletePicture,
+    FillForm,
+    AttachFiles,
+    DetachFile,
     Save,
     SaveAs,
     Extract,
+    /// Writing an attached file to disk.
+    SaveFile,
+    Print,
+}
+
+impl Action {
+    /// Whether the list of attached files can be different after this step.
+    pub(crate) fn touches_files(self) -> bool {
+        matches!(self, Self::AttachFiles | Self::DetachFile | Self::InsertPages)
+    }
 }
 
 /// An operation that takes a while.
@@ -70,6 +86,8 @@ pub struct Status {
     pub info: DocInfo,
     pub pages: Arc<PageTable>,
     pub outline: Arc<Vec<OutlineItem>>,
+    /// Files attached to the document.
+    pub files: Arc<Vec<Attachment>>,
     /// There is something to save.
     pub modified: bool,
     /// The document cannot be saved under its present name: it is new, or the file is damaged.
@@ -80,6 +98,8 @@ pub struct Status {
     pub undo: Option<Action>,
     pub redo: Option<Action>,
     pub busy: Option<Busy>,
+    /// Pages are being printed; everything else goes on meanwhile.
+    pub printing: Option<Arc<PrintProgress>>,
     /// Grows with every change of `pages`.
     pub revision: u64,
 }
@@ -90,6 +110,10 @@ pub enum Notice {
     Failed(Action, String),
     Saved(PathBuf),
     Extracted(PathBuf),
+    /// An attached file was written to disk.
+    FileSaved(PathBuf),
+    /// So many pages went to the printer.
+    Printed(usize),
     /// New pages are in the document: the first one and their number.
     Inserted(PageId, usize),
     /// The last picture of this page is new.
@@ -111,11 +135,14 @@ pub struct PageLink {
     pub uri: String,
 }
 
-/// Text and links of a page, loaded on demand.
+/// What a page offers besides its looks, loaded on demand.
 #[derive(Debug, Default)]
 pub struct PageDetails {
     pub text: PageText,
     pub links: Vec<PageLink>,
+    pub files: Vec<PageFile>,
+    /// Form fields that can be filled in.
+    pub fields: Vec<Field>,
 }
 
 enum Details {
@@ -149,6 +176,8 @@ pub(crate) enum Command {
     Save,
     SaveAs(PathBuf),
     Extract(Vec<PageId>, PathBuf),
+    SaveFile(FileChoice, PathBuf),
+    Print(Box<PrintJob>),
     /// A file was written in the background.
     Written(Action, PathBuf, Result<(), Error>),
     Close,
@@ -340,12 +369,14 @@ impl Session {
                 info: DocInfo::default(),
                 pages: Arc::default(),
                 outline: Arc::default(),
+                files: Arc::default(),
                 modified: false,
                 needs_name: path.is_none(),
                 signed: false,
                 undo: None,
                 redo: None,
                 busy: None,
+                printing: None,
                 revision: 0,
             }),
             notices: Mutex::default(),
@@ -439,6 +470,21 @@ impl Session {
         self.shared.send(Command::Edit(Edit::Picture(page, edit)));
     }
 
+    /// Changes the contents of a form field; see [`Field::index`].
+    pub fn fill_field(&self, page: PageId, field: usize, value: FieldValue) {
+        self.shared.send(Command::Edit(Edit::Fill(page, field, value)));
+    }
+
+    /// Attaches files to the document.
+    pub fn attach_files(&self, files: Vec<PathBuf>) {
+        self.shared.send(Command::Edit(Edit::Attach(files)));
+    }
+
+    /// Removes an attached file; see [`Attachment::key`].
+    pub fn detach_file(&self, key: Vec<u8>) {
+        self.shared.send(Command::Edit(Edit::Detach(key)));
+    }
+
     /// Changes a text in one step.
     pub fn change_text(&self, edit: TextEdit) {
         self.shared.send(Command::ChangeText(edit));
@@ -490,6 +536,16 @@ impl Session {
         self.shared.send(Command::Extract(pages, path.to_owned()));
     }
 
+    /// Writes an attached file to disk.
+    pub fn save_file(&self, file: FileChoice, path: &Path) {
+        self.shared.send(Command::SaveFile(file, path.to_owned()));
+    }
+
+    /// Prints pages in the background; see [`Status::printing`].
+    pub fn print(&self, job: PrintJob) {
+        self.shared.send(Command::Print(Box::new(job)));
+    }
+
     /// Stops the running save or extraction.
     pub fn cancel(&self) {
         if let Some(busy) = self.status().busy {
@@ -525,7 +581,7 @@ impl Session {
         None
     }
 
-    /// Text and links of a page; `None` while they are being loaded.
+    /// Text, links and more of a page; `None` while they are being loaded.
     pub fn page_details(&self, page: PageKey) -> Option<Arc<PageDetails>> {
         let mut details = self.shared.details.lock().unwrap();
         match details.get(&page) {
@@ -548,7 +604,13 @@ impl Session {
                     uri: link.uri,
                 });
                 let text = doc.page_text(index, None).unwrap_or_default();
-                Details::Ready(Arc::new(PageDetails { text, links: links.collect() }))
+                let (files, fields) = match (doc.page_object(index), doc.page_info(index)) {
+                    (Ok(page), Ok(info)) => {
+                        (attachments::on_page(&page, &info.to_view), forms::on_page(doc, &page, &info.to_view))
+                    }
+                    _ => Default::default(),
+                };
+                Details::Ready(Arc::new(PageDetails { text, links: links.collect(), files, fields }))
             });
             let mut all = shared.details.lock().unwrap();
             match details {

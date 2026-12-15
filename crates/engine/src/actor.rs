@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 
 use koko_mupdf::{DocInfo, Document, Error, LIST_ANNOTS, LIST_WIDGETS, Obj, Result};
 
+use crate::attachments;
 use crate::content::Editor;
 use crate::drafts::{self, OUTDATED, OpenDraft, PictureEdit};
 use crate::edits::{self, Edit, Insertion, NewFile, PasswordNeeded};
@@ -126,6 +127,8 @@ impl Actor {
                     Command::Save => self.save(),
                     Command::SaveAs(path) => self.save_as(path),
                     Command::Extract(pages, path) => self.extract(&pages, path),
+                    Command::SaveFile(file, path) => self.save_file(&file, path),
+                    Command::Print(job) => self.print(*job),
                     _ => {}
                 }
             }
@@ -178,6 +181,7 @@ impl Actor {
         });
         actor.use_file(&info);
         shared.update(|s| s.phase = Phase::Ready);
+        actor.publish_files();
         let outline = actor.doc.outline().unwrap_or_default();
         let signed = is_signed(&actor.doc).unwrap_or(false);
         shared.update(|s| {
@@ -236,6 +240,7 @@ impl Actor {
             s.phase = Phase::Ready;
         });
         actor.publish(true);
+        actor.publish_files();
         Ok(Some(actor))
     }
 
@@ -289,6 +294,13 @@ impl Actor {
         });
     }
 
+    pub(crate) fn publish_files(&self) {
+        let files = attachments::list(&self.doc);
+        if *self.shared.status().files != files {
+            self.shared.update(|s| s.files = Arc::new(files));
+        }
+    }
+
     pub(crate) fn fail(&self, action: Action, error: Error) {
         if error.message != OUTDATED {
             self.shared.notify(Notice::Failed(action, error.message));
@@ -309,6 +321,13 @@ impl Actor {
                 self.change(action, |doc, entries| edits::insert_blank(doc, entries, before));
                 self.announce_new();
             }
+            Edit::Fill(page, field, value) => {
+                let mut editor = std::mem::take(&mut self.editor);
+                self.change(action, |doc, entries| edits::fill(doc, &mut editor.fonts, entries, page, field, &value));
+                self.editor = editor;
+            }
+            Edit::Attach(files) => self.change(action, |doc, _| attachments::attach(doc, &files)),
+            Edit::Detach(key) => self.change(action, |doc, _| attachments::detach(doc, &key)),
             Edit::Picture(page, edit) => {
                 let mut editor = std::mem::take(&mut self.editor);
                 let result = self
@@ -377,7 +396,8 @@ impl Actor {
             return Ok(()); // nothing to change
         }
         let old = std::mem::replace(&mut self.pages.entries, entries);
-        if action == Action::RotatePages {
+        // These steps leave the text of the pages as it was.
+        if matches!(action, Action::RotatePages | Action::FillForm) {
             let mut texts = self.shared.text_index.lock().unwrap();
             old.iter()
                 .zip(&self.pages.entries)
@@ -388,6 +408,9 @@ impl Actor {
         let structural = matches!(pages, OldPages::All(_));
         self.add_step(Step { action, pages });
         self.publish(structural);
+        if action.touches_files() {
+            self.publish_files();
+        }
         Ok(())
     }
 
@@ -412,8 +435,12 @@ impl Actor {
         }
         step.pages.exchange(&mut self.pages.entries);
         let structural = matches!(step.pages, OldPages::All(_));
+        let files = step.action.touches_files();
         self.position = if forward { self.position + 1 } else { at };
         self.publish(structural);
+        if files {
+            self.publish_files();
+        }
     }
 
     pub(crate) fn is_modified(&self) -> bool {

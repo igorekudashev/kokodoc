@@ -8,6 +8,7 @@ use eframe::egui::{
     self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
     RichText, Sense, TextEdit, Ui, vec2,
 };
+use koko_engine::attachments::FileChoice;
 use koko_engine::images::PictureSource;
 use koko_engine::pages::{PageId, PageKey};
 use koko_engine::pdf::Point;
@@ -17,6 +18,7 @@ use koko_engine::session::{Notice, Phase, Session, Status};
 use crate::commands::UiCommand;
 use crate::files::{self, Dialogs, Purpose};
 use crate::messages;
+use crate::printing::{Pages, PrintWindow};
 use crate::questions::{Answer, Question};
 use crate::selection;
 use crate::settings::Settings;
@@ -38,6 +40,7 @@ const SHORTCUTS: &[(Modifiers, Key, UiCommand)] = &[
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, UiCommand::Redo),
     (Modifiers::COMMAND, Key::O, UiCommand::Open),
     (Modifiers::COMMAND, Key::S, UiCommand::Save),
+    (Modifiers::COMMAND, Key::P, UiCommand::Print),
     (Modifiers::COMMAND, Key::Z, UiCommand::Undo),
     (Modifiers::COMMAND, Key::Y, UiCommand::Redo),
     (Modifiers::COMMAND, Key::F, UiCommand::Find),
@@ -62,6 +65,9 @@ pub struct App {
     toasts: Vec<Toast>,
     focus_search: bool,
     question: Option<Question>,
+    printing: PrintWindow,
+    /// What is printed goes to this file (automatic tests).
+    print_output: Option<PathBuf>,
     /// The window is being closed; documents with unsaved changes are dealt with one after the other.
     quitting: bool,
     /// Text collected in the background for the clipboard.
@@ -85,6 +91,8 @@ impl App {
         let mut app = Self {
             renderer: Renderer::new(move || for_renderer()),
             dialogs: Dialogs::new(wake.clone()),
+            printing: PrintWindow::new(wake.clone()),
+            print_output: None,
             wake,
             tabs: Vec::new(),
             active: 0,
@@ -129,13 +137,18 @@ impl App {
         self.dialogs.prepare_answer(files);
     }
 
+    /// Print jobs go to a file instead of the printer from now on.
+    pub fn prepare_print_output(&mut self, file: PathBuf) {
+        self.print_output = Some(file);
+    }
+
     /// Whether everything on screen is final.
     pub fn is_settled(&self) -> bool {
         self.renderer.is_idle()
             && self.tabs.iter().all(|t| {
                 let status = t.session.status();
                 let searching = t.finder.search.as_ref().is_some_and(|s| !s.is_finished());
-                !searching && status.phase != Phase::Opening && status.busy.is_none()
+                !searching && status.phase != Phase::Opening && status.busy.is_none() && status.printing.is_none()
             })
     }
 
@@ -187,8 +200,8 @@ impl App {
     /// Closes a document, after a question if there are unsaved changes.
     fn close_tab(&mut self, index: usize) {
         let tab = &mut self.tabs[index];
-        let typed = tab.edit.has_changes();
-        tab.edit.finish(&tab.session);
+        let typed = tab.has_typed();
+        tab.finish_typing();
         let status = tab.session.status();
         if status.phase == Phase::Ready && (status.modified || typed || status.busy.is_some()) {
             self.active = index;
@@ -210,7 +223,7 @@ impl App {
     /// Saves a document; asks for a name or a confirmation where necessary.
     fn save(&mut self, id: u64, confirmed: bool) {
         let Some(tab) = self.tab(id) else { return };
-        tab.edit.finish(&tab.session);
+        tab.finish_typing();
         let status = tab.session.status();
         if status.busy.is_some() || status.phase != Phase::Ready {
             return;
@@ -226,7 +239,7 @@ impl App {
 
     fn save_as(&mut self, id: u64) {
         let Some(tab) = self.tab(id) else { return };
-        tab.edit.finish(&tab.session);
+        tab.finish_typing();
         let status = tab.session.status();
         if status.busy.is_none() && status.phase == Phase::Ready {
             let damaged = status.needs_name && status.path.is_some();
@@ -273,6 +286,18 @@ impl App {
                             tab.edit.await_replacement();
                             tab.session.replace_picture(page, key, picture, source);
                         }
+                    }
+                }
+                Purpose::Attach { tab } => {
+                    if let Some(tab) = self.tab(tab) {
+                        tab.session.attach_files(files);
+                    }
+                }
+                Purpose::SaveFile { tab, file } => {
+                    if self.tab_with(&files[0]).is_some() {
+                        self.toast(ctx, "Файл с таким именем открыт в одной из вкладок. Выберите другое имя.", true);
+                    } else if let Some(tab) = self.tab(tab) {
+                        tab.session.save_file(file, &files[0]);
                     }
                 }
                 Purpose::Extract { tab, pages } => {
@@ -340,6 +365,14 @@ impl App {
                         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                         self.toast(ctx, format!("Страницы записаны в «{name}»"), false);
                     }
+                    Notice::FileSaved(path) => {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        self.toast(ctx, format!("Файл сохранён: «{name}»"), false);
+                    }
+                    Notice::Printed(count) => {
+                        let text = format!("Отправлено на принтер: {}", messages::page_count(count));
+                        self.toast(ctx, text, false);
+                    }
                     Notice::Inserted(first, count) => {
                         let pages = tab.session.status().pages;
                         if let Some(at) = pages.index_of_id(first) {
@@ -375,7 +408,7 @@ impl App {
     fn quit(&mut self, ctx: &Context) {
         let unsettled = self.tabs.iter().position(|t| {
             let status = t.session.status();
-            status.phase == Phase::Ready && (status.modified || t.edit.has_changes() || status.busy.is_some())
+            status.phase == Phase::Ready && (status.modified || t.has_typed() || status.busy.is_some())
         });
         if unsettled.is_some() && ctx.input(|i| i.viewport().close_requested()) {
             self.quitting = true;
@@ -418,7 +451,7 @@ impl App {
                 return;
             }
             UiCommand::Find => {}
-            _ => tab.edit.finish(&tab.session),
+            _ => tab.finish_typing(),
         }
         let pages = &status.pages;
         let chosen = tab.thumbnails.chosen(pages, tab.view.current_page());
@@ -434,6 +467,13 @@ impl App {
             _ if status.busy.is_some() => {}
             UiCommand::Save => self.save(id, false),
             UiCommand::SaveAs => self.save_as(id),
+            UiCommand::Print if status.printing.is_some() => {
+                self.toast(ctx, "Этот документ ещё печатается", false);
+            }
+            UiCommand::Print => {
+                let all = pages.entries.iter().map(|e| e.id).collect();
+                self.printing.open(id, Pages { all, current: tab.view.current_page(), chosen });
+            }
             UiCommand::Edit => tab.edit.set_active(!tab.edit.active, &tab.session),
             UiCommand::AddPicture => {
                 let (page, at) = tab.middle(&status);
@@ -475,11 +515,21 @@ impl App {
                 self.dialogs.ask(Purpose::Extract { tab: id, pages: chosen }, Some(&suggestion));
             }
             UiCommand::MovePages(before) => tab.session.move_pages(chosen, before),
+            UiCommand::AttachFiles => self.dialogs.ask(Purpose::Attach { tab: id }, None),
+            UiCommand::SaveFile(file, name) => {
+                let folder = status.path.as_deref().and_then(Path::parent).unwrap_or(Path::new(""));
+                self.dialogs.ask(Purpose::SaveFile { tab: id, file }, Some(&folder.join(name)));
+            }
+            UiCommand::DetachFile(key) => {
+                let name = status.files.iter().find(|f| f.key == key).map(|f| f.name.clone()).unwrap_or_default();
+                tab.session.detach_file(key);
+                self.toast(ctx, format!("Удалён файл «{name}». Вернуть — Ctrl+Z"), false);
+            }
         }
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.question.is_some() {
+        if self.question.is_some() || self.printing.is_open() {
             return;
         }
         for (modifiers, key, command) in SHORTCUTS {
@@ -592,7 +642,7 @@ impl App {
         match self.page_under_files(at) {
             Some((page, place)) if documents.is_empty() => {
                 let tab = &mut self.tabs[self.active];
-                tab.edit.finish(&tab.session);
+                tab.finish_typing();
                 for picture in pictures {
                     tab.session.add_picture(page, PictureSource::File(picture), Some(place));
                 }
@@ -653,6 +703,11 @@ impl App {
             && let Some(answer) = question.show(&ctx)
         {
             self.use_answer(&ctx, answer);
+        }
+        if let Some((tab, job)) = self.printing.show(&ctx, self.print_output.as_ref())
+            && let Some(tab) = self.tab(tab)
+        {
+            tab.session.print(job);
         }
         self.show_toasts(&ctx);
         self.drop_hint(&ctx);
@@ -790,6 +845,7 @@ impl App {
                             (Panel::Pages, icon::PAGES, "Страницы"),
                             (Panel::Contents, icon::CONTENTS, "Оглавление"),
                             (Panel::Search, icon::SEARCH, "Результаты поиска"),
+                            (Panel::Files, icon::CLIP, "Прикреплённые файлы"),
                         ] {
                             if theme::icon_button(ui, symbol, hint, true, panel == which).clicked() {
                                 tab.panel = Some(which);
@@ -826,6 +882,7 @@ impl App {
                                 tab.view.go_to(page, y);
                             }
                         }
+                        Panel::Files => sidebar::attached_files(ui, &status, &mut commands),
                         Panel::Search => {
                             let finder = &mut tab.finder;
                             let scroll = std::mem::take(&mut finder.scroll_list);
@@ -856,6 +913,9 @@ impl App {
         for action in actions {
             match action {
                 ViewAction::OpenUrl(url) => self.question = Some(Question::OpenUrl(url)),
+                ViewAction::SaveFile(page, note, name) => {
+                    commands.push(UiCommand::SaveFile(FileChoice::OnPage(page, note), name));
+                }
                 ViewAction::Pressed => tab.pages_active = false,
             }
         }
@@ -871,7 +931,7 @@ impl App {
         let free = status.busy.is_none();
         // Narrow windows do without buttons that have an equivalent elsewhere.
         let width = ui.available_width();
-        let (show_zoom, show_arrows) = (width > 940.0, width > 800.0);
+        let (show_zoom, show_print, show_arrows) = (width > 980.0, width > 860.0, width > 800.0);
         egui::Panel::top("toolbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -887,6 +947,9 @@ impl App {
                 button(ui, icon::OPEN, "Открыть файл (Ctrl+O)", true, UiCommand::Open);
                 let can_save = free && (status.modified || status.needs_name);
                 button(ui, icon::SAVE, "Сохранить (Ctrl+S)", can_save, UiCommand::Save);
+                if show_print {
+                    button(ui, icon::PRINT, "Печать (Ctrl+P)", free, UiCommand::Print);
+                }
                 theme::divider(ui);
                 let hint = |what: &str, step: Option<_>, keys: &str| match step {
                     Some(step) => format!("{what}: {} ({keys})", messages::step(step)),
@@ -919,6 +982,20 @@ impl App {
 
     /// Shows how far a long operation is.
     fn progress(&mut self, ui: &mut Ui, status: &Status) {
+        if let Some(printing) = &status.printing {
+            let (done, total) = printing.pages();
+            let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(12, 6));
+            egui::Panel::bottom("printing").frame(frame).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Печать: страница {} из {total}", (done + 1).min(total)));
+                    ui.add(egui::ProgressBar::new(done as f32 / total.max(1) as f32).desired_width(260.0));
+                    if ui.button("Отмена").clicked() {
+                        printing.cancel();
+                    }
+                });
+            });
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let Some(busy) = &status.busy else {
             self.busy_since = None;
             return;
@@ -1100,6 +1177,7 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
                 }
             };
             item(ui, icon::SAVE_AS, "Сохранить как…", "Ctrl+Shift+S", UiCommand::SaveAs);
+            item(ui, icon::PRINT, "Печать…", "Ctrl+P", UiCommand::Print);
             item(ui, icon::EXTRACT, "Сохранить страницы в новый файл…", "", UiCommand::ExtractPages);
             ui.separator();
             item(ui, icon::PAGE, "Вставить пустую страницу", "", UiCommand::InsertBlank);
@@ -1107,6 +1185,7 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
             item(ui, icon::JOIN, "Соединить файлы в новый документ…", "", UiCommand::Join);
             ui.separator();
             item(ui, icon::PICTURE, "Добавить картинку на страницу…", "", UiCommand::AddPicture);
+            item(ui, icon::CLIP, "Прикрепить файлы к документу…", "", UiCommand::AttachFiles);
         });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Другие действия"));
     response.on_hover_text("Другие действия");

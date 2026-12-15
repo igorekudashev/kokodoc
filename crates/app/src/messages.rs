@@ -12,6 +12,20 @@ pub fn page_count(n: usize) -> String {
     format!("{n} {word}")
 }
 
+/// "812 байт", "14 КБ", "3,2 МБ".
+pub fn file_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["КБ", "МБ", "ГБ"];
+    if bytes < 1024 {
+        return format!("{bytes} байт");
+    }
+    let (mut size, mut unit) = (bytes as f64 / 1024.0, 0);
+    while size >= 999.5 && unit + 1 < UNITS.len() {
+        (size, unit) = (size / 1024.0, unit + 1);
+    }
+    let digits = usize::from(size < 9.95);
+    format!("{size:.digits$} {}", UNITS[unit]).replace('.', ",")
+}
+
 /// Name of a step in the history: "Отменить: …".
 pub fn step(action: Action) -> &'static str {
     match action {
@@ -24,7 +38,11 @@ pub fn step(action: Action) -> &'static str {
         Action::AddPicture => "новая картинка",
         Action::ChangePicture => "изменение картинки",
         Action::DeletePicture => "удаление картинки",
-        Action::Save | Action::SaveAs | Action::Extract => "запись файла",
+        Action::FillForm => "заполнение формы",
+        Action::AttachFiles => "прикрепление файла",
+        Action::DetachFile => "удаление прикреплённого файла",
+        Action::Save | Action::SaveAs | Action::Extract | Action::SaveFile => "запись файла",
+        Action::Print => "печать",
     }
 }
 
@@ -32,6 +50,7 @@ pub fn step(action: Action) -> &'static str {
 pub fn progress(action: Action) -> &'static str {
     match action {
         Action::Extract => "Страницы записываются в новый файл",
+        Action::SaveFile => "Файл записывается на диск",
         _ => "Документ сохраняется",
     }
 }
@@ -47,6 +66,11 @@ pub fn failure(action: Action) -> &'static str {
         Action::AddPicture => "Картинка не добавлена",
         Action::ChangePicture => "Картинка не изменена",
         Action::DeletePicture => "Картинка не удалена",
+        Action::FillForm => "Поле не заполнено",
+        Action::AttachFiles => "Файл не прикреплён",
+        Action::DetachFile => "Прикреплённый файл не удалён",
+        Action::SaveFile => "Файл не сохранён",
+        Action::Print => "Документ не напечатан",
         Action::Save | Action::SaveAs => "Документ не сохранён",
         Action::Extract => "Страницы не извлечены",
     }
@@ -61,6 +85,9 @@ pub fn explain(reason: &str) -> String {
         return format!("{name}: {}", explain(rest));
     }
     let windows = reason.split("Windows error ").nth(1).and_then(|s| s.trim_end_matches(')').parse::<u32>().ok());
+    if let Some(code) = windows.filter(|_| reason.contains("print")) {
+        return format!("Принтер недоступен (ошибка Windows {code}). Проверьте, включён ли он.");
+    }
     if let Some(code) = windows {
         let text = match code {
             2 | 3 => "Файл не найден. Возможно, его переместили или удалили.",
@@ -81,6 +108,8 @@ pub fn explain(reason: &str) -> String {
         ("out of memory", "Не хватает памяти."),
         ("unknown image file format", "Это не PDF и не картинка известного вида."),
         ("the picture is damaged", "Картинка повреждена."),
+        ("too large to be attached", "Файл слишком большой: прикрепить можно файлы до 1 ГБ."),
+        ("attached file is missing", "Содержимого этого файла в документе нет."),
         ("degenerate transform", "Страница устроена так, что её нельзя править."),
         ("cannot recognize", "Это не PDF или файл сильно повреждён."),
         ("no objects found", "Это не PDF или файл сильно повреждён."),
@@ -100,9 +129,16 @@ mod tests {
     fn errors_are_explained() {
         assert!(explain("cannot open file (Windows error 2)").contains("не найден"));
         assert!(explain("cannot write file (Windows error 112)").contains("место"));
+        assert!(explain("cannot open printer (Windows error 5)").contains("Принтер"));
         assert!(explain("something odd").contains("something odd"));
         // Errors of inserted files begin with the name of the file.
         assert!(explain("отчёт.pdf: cannot open file (Windows error 5)").starts_with("отчёт.pdf: Нет доступа"));
+    }
+
+    #[test]
+    fn file_sizes_are_short() {
+        let sizes = [0, 812, 1024, 14_500, 1_048_000, 3_400_000, 5 << 30].map(file_size);
+        assert_eq!(sizes, ["0 байт", "812 байт", "1,0 КБ", "14 КБ", "1,0 МБ", "3,2 МБ", "5,0 ГБ"]);
     }
 
     #[test]

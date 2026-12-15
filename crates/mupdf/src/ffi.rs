@@ -328,6 +328,7 @@ unsafe extern "C" {
     pub fn kk_obj_bool(ctx: Ctx, obj: Obj, out: *mut c_int) -> c_int;
     pub fn kk_obj_name(ctx: Ctx, obj: Obj, out: *mut *const c_char) -> c_int;
     pub fn kk_obj_string(ctx: Ctx, obj: Obj, out: *mut *const c_char, len: *mut usize) -> c_int;
+    pub fn kk_obj_text(ctx: Ctx, obj: Obj, out: *mut *const c_char) -> c_int;
     pub fn kk_array_len(ctx: Ctx, obj: Obj, out: *mut c_int) -> c_int;
     pub fn kk_array_get(ctx: Ctx, obj: Obj, index: c_int, out: *mut Obj) -> c_int;
     pub fn kk_dict_len(ctx: Ctx, obj: Obj, out: *mut c_int) -> c_int;
@@ -351,6 +352,7 @@ unsafe extern "C" {
     pub fn kk_dict_del(ctx: Ctx, dict: Obj, key: *const c_char) -> c_int;
     pub fn kk_add_object(ctx: Ctx, doc: Doc, obj: Obj, out: *mut Obj) -> c_int;
     pub fn kk_load_stream(ctx: Ctx, obj: Obj, raw: c_int, out: *mut kk_bytes) -> c_int;
+    pub fn kk_write_stream(ctx: Ctx, obj: Obj, path: *const u16, progress: *const kk_save_progress) -> c_int;
     pub fn kk_add_stream(
         ctx: Ctx,
         doc: Doc,

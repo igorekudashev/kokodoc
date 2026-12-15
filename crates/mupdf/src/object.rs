@@ -2,9 +2,10 @@
 
 use std::ffi::CStr;
 use std::marker::PhantomData;
+use std::path::Path;
 use std::ptr::null_mut;
 
-use crate::document::Document;
+use crate::document::{Document, SaveProgress, wide};
 use crate::geometry::{Matrix, Rect};
 use crate::{Error, Result, check, cstring, ctx, ffi, take_bytes};
 
@@ -124,6 +125,15 @@ impl<'d> Obj<'d> {
         check(unsafe { ffi::kk_obj_string(ctx(), self.raw, &mut p, &mut len) }).ok()?;
         Some(unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) }.to_vec())
     }
+    /// A string object as text, whatever encoding it has in the file.
+    pub fn as_text(&self) -> Option<String> {
+        if self.kind() != Kind::String {
+            return None;
+        }
+        let mut p = std::ptr::null();
+        check(unsafe { ffi::kk_obj_text(ctx(), self.raw, &mut p) }).ok()?;
+        Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+    }
     /// Array of numbers.
     pub fn as_reals(&self) -> Option<Vec<f32>> {
         self.is_array().then(|| self.items().iter().map(|o| o.as_real().unwrap_or(0.0)).collect())
@@ -226,6 +236,11 @@ impl<'d> Obj<'d> {
         let mut b = ffi::kk_bytes::default();
         check(unsafe { ffi::kk_load_stream(ctx(), self.raw, raw, &mut b) })?;
         Ok(take_bytes(b))
+    }
+
+    /// Writes the decoded contents to a new file. Every part that is written shows up in `progress`.
+    pub fn write_stream(&self, path: &Path, progress: &SaveProgress) -> Result<()> {
+        check(unsafe { ffi::kk_write_stream(ctx(), self.raw, wide(path).as_ptr(), progress) })
     }
 
     /// PDF syntax of the object.
