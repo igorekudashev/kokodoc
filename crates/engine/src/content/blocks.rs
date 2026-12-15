@@ -385,14 +385,14 @@ fn column_edge(rows: &[Row], chain: &[usize]) -> (f32, bool) {
     let size = rows[chain[0]].size;
     let straight = chain.iter().filter(|&&i| own - rows[i].u1 < 0.12 * size).count();
     let long = chain.iter().filter(|&&i| own - rows[i].u1 < 0.2 * (own - rows[i].u0)).count();
-    let is_certain = straight > 2 || (long > 3 && 2 * long > chain.len());
+    let is_certain = straight > 2 || (long > 2 && 2 * long > chain.len());
     if straight > 2 || chain.len() > 4 || chain.iter().any(|&i| rows[i].followed) {
         return (own, is_certain);
     }
     // Two or three short lines say little: text with the same left edge shows how far lines can reach.
     let left = chain.iter().map(|&i| rows[i].u0).fold(f32::MAX, f32::min);
     let similar = rows.iter().filter(|r| (r.u0 - left).abs() < 3.0 * size && !r.followed);
-    (similar.map(|r| r.u1).fold(own, f32::max), false)
+    (similar.map(|r| r.u1).fold(own, f32::max), is_certain)
 }
 
 /// Whether a line belongs to the paragraph above it. `right`: right edge of the column.
