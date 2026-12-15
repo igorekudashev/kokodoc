@@ -1615,7 +1615,7 @@ dependencies = [
 
 [[package]]
 name = "koko-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "image-webp",
  "koko-mupdf",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "koko-mupdf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cc",
  "mimalloc",
@@ -1633,7 +1633,7 @@ dependencies = [
 
 [[package]]
 name = "koko-pdf"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "egui_kittest",
