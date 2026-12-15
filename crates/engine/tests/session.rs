@@ -61,7 +61,7 @@ fn search_finds_every_page() {
     let search = session.search(Query::new("page").unwrap(), 150);
     wait("searching", || search.is_finished());
     assert_eq!(search.hit_count(), 300);
-    assert_eq!(search.first_from(7), Some(Place { page: 7, number: 0 }));
+    assert_eq!(search.nearest(), Some(Place { page: 150, number: 0 }));
     assert_eq!(search.position(Place { page: 7, number: 0 }), 7);
     assert_eq!(search.place(299), Some(Place { page: 299, number: 0 }));
 
@@ -71,6 +71,16 @@ fn search_finds_every_page() {
     assert_eq!(search.hit_count(), 1);
     let (page, hit) = search.slice(0..1).remove(0);
     assert_eq!((page, hit.found.as_str()), (122, "Page 123"));
+
+    // The closest result after the start comes first, no matter which page is ready first.
+    for from in (0..300).step_by(7) {
+        let search = session.search(Query::new("Page").unwrap(), from);
+        wait("the closest result", || search.nearest().is_some());
+        assert_eq!(search.nearest(), Some(Place { page: from, number: 0 }));
+    }
+    let search_from_the_end = session.search(Query::new("Page 5").unwrap(), 299);
+    wait("the first result from the beginning", || search_from_the_end.nearest().is_some());
+    assert_eq!(search_from_the_end.nearest().map(|place| place.page), Some(4));
 
     // Shapes of the result on the page.
     let key = search.key(Place { page, number: 0 }).unwrap();

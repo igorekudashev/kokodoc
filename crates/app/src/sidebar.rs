@@ -254,9 +254,16 @@ impl Thumbnails {
             Color32::TRANSPARENT
         };
         painter.rect_filled(cell.shrink2(vec2(4.0, 0.0)).translate(vec2(0.0, -4.0)), 6.0, fill);
-        painter.rect_filled(rect, 0.0, Color32::WHITE);
         let scale = zoom * ppp;
-        cache.paint(&painter.with_clip_rect(rect.intersect(painter.clip_rect())), entry, rect, scale, Spot::Panel);
+        // A thumbnail is one picture whatever the page consists of.
+        let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
+        let needed = cache.needed(view.session.id(), view.renderer, entry, scale, whole);
+        let is_sharp = needed.iter().all(|(_, missing)| !missing);
+        if is_sharp {
+            cache.is_complete(entry, Spot::Panel);
+        }
+        let clipped = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        cache.paint(&clipped, entry, rect, scale, Spot::Panel, is_sharp);
         let stroke = if is_current { Stroke::new(2.0, ACCENT) } else { visuals.widgets.noninteractive.bg_stroke };
         painter.rect_stroke(rect, 0.0, stroke, StrokeKind::Outside);
         painter.text(
@@ -266,12 +273,6 @@ impl Thumbnails {
             FontId::proportional(12.0),
             if is_current { visuals.text_color() } else { theme::weak(ui) },
         );
-        // A thumbnail is one picture whatever the page consists of.
-        let whole = Rect::from_min_size(pos2(0.0, 0.0), size * ppp);
-        let needed = cache.needed(view.session.id(), view.renderer, entry, scale, whole);
-        if needed.iter().all(|(_, missing)| !missing) {
-            cache.is_complete(entry, Spot::Panel);
-        }
         needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id).collect()
     }
 

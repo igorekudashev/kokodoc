@@ -194,8 +194,9 @@ pub struct Search {
     changed: HashSet<usize>,
     /// Position in the search order of the next chunk of pages.
     next: AtomicUsize,
+    /// The page that is searched first; the pages before it come after the last one.
     start: usize,
-    done: AtomicUsize,
+    progress: Mutex<Progress>,
     count: AtomicUsize,
     stopped: AtomicBool,
     /// Results by page index.
@@ -206,6 +207,30 @@ pub struct Search {
 /// Pages per task: about ten milliseconds of work.
 const CHUNK: usize = 8;
 
+/// Several workers search at once, so pages are not finished in order.
+struct Progress {
+    /// By position in the search order.
+    searched: Vec<bool>,
+    done: usize,
+    /// All pages before this position are done.
+    certain: usize,
+}
+
+impl Progress {
+    fn new(pages: usize) -> Self {
+        Self { searched: vec![false; pages], done: 0, certain: 0 }
+    }
+
+    fn finish(&mut self, position: usize) {
+        if !std::mem::replace(&mut self.searched[position], true) {
+            self.done += 1;
+        }
+        while self.searched.get(self.certain) == Some(&true) {
+            self.certain += 1;
+        }
+    }
+}
+
 impl Search {
     pub fn hit_count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
@@ -213,7 +238,7 @@ impl Search {
 
     /// Searched and total number of pages.
     pub fn progress(&self) -> (usize, usize) {
-        (self.done.load(Ordering::Relaxed).min(self.pages.len()), self.pages.len())
+        (self.progress.lock().unwrap().done, self.pages.len())
     }
 
     pub fn is_finished(&self) -> bool {
@@ -242,9 +267,16 @@ impl Search {
         hits.range(..place.page).map(|(_, h)| h.len()).sum::<usize>() + place.number
     }
 
-    /// The first result on a page or after it.
-    pub fn first_from(&self, page: usize) -> Option<Place> {
-        self.hits.lock().unwrap().range(page..).next().map(|(&page, _)| Place { page, number: 0 })
+    /// The closest result after the place where the search began, once it is certain that there is no closer one.
+    pub fn nearest(&self) -> Option<Place> {
+        let certain = if self.is_finished() { self.pages.len() } else { self.progress.lock().unwrap().certain };
+        let end = self.start + certain;
+        let hits = self.hits.lock().unwrap();
+        let mut found = hits.range(self.start..end.min(self.pages.len())).next();
+        if found.is_none() && end > self.pages.len() {
+            found = hits.range(..end - self.pages.len()).next();
+        }
+        found.map(|(&page, _)| Place { page, number: 0 })
     }
 
     /// Key of the page a result is on.
@@ -296,8 +328,11 @@ impl Search {
         shared.text_index.lock().unwrap().insert(key, text.into());
     }
 
-    fn finish_pages(&self, shared: &Shared, count: usize) {
-        self.done.fetch_add(count, Ordering::Relaxed);
+    fn finish_pages(&self, shared: &Shared, pages: impl Iterator<Item = usize>) {
+        let total = self.pages.len();
+        let mut progress = self.progress.lock().unwrap();
+        pages.for_each(|page| progress.finish((page + total - self.start) % total));
+        drop(progress);
         let mut last = self.last_wake.lock().unwrap();
         if last.elapsed() > Duration::from_millis(60) || self.is_finished() {
             *last = Instant::now();
@@ -315,7 +350,7 @@ impl Search {
         }
         let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
         let mut unread = Vec::new();
-        let mut count = 0;
+        let mut finished = Vec::new();
         for &page in chunk.iter().filter(|page| !self.changed.contains(page)) {
             let entry = &self.pages.entries[page];
             let known = shared.text_index.lock().unwrap().get(entry.key);
@@ -323,7 +358,7 @@ impl Search {
                 (None, Some(source)) => unread.push((page, source)),
                 (known, _) => {
                     self.examine(page, &known.unwrap_or_default());
-                    count += 1;
+                    finished.push(page);
                 }
             }
         }
@@ -332,7 +367,8 @@ impl Search {
                 self.read(&shared, page, doc, index);
             }
         });
-        self.finish_pages(&shared, count + unread.len() - left.len());
+        finished.extend(unread.iter().map(|(page, _)| *page).filter(|page| !left.contains(page)));
+        self.finish_pages(&shared, finished.into_iter());
         self.clone().read_changed(&shared, left);
         let renderer = shared.renderer().clone();
         renderer.spawn_background(move || self.work(shared));
@@ -348,7 +384,7 @@ impl Search {
             if let Some((doc, index)) = found.filter(|_| !self.stopped.load(Ordering::Relaxed)) {
                 self.read(&for_task, page, doc, index);
             }
-            self.finish_pages(&for_task, 1);
+            self.finish_pages(&for_task, std::iter::once(page));
         });
     }
 }
@@ -370,7 +406,7 @@ impl Session {
             query,
             start: from.min(pages.len().saturating_sub(1)),
             next: AtomicUsize::new(0),
-            done: AtomicUsize::new(0),
+            progress: Mutex::new(Progress::new(pages.len())),
             count: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             hits: Mutex::default(),
@@ -402,6 +438,21 @@ mod tests {
         assert_eq!(find("цена — 5 «штук»", "- 5 \"шт"), ["— 5 «шт"]);
         assert_eq!(find("aaaa", "aa"), ["aa", "aa"]);
         assert!(Query::new("  \u{ad} ").is_none());
+    }
+
+    #[test]
+    fn only_an_unbroken_row_of_pages_is_certain() {
+        let mut progress = Progress::new(5);
+        let mut finish = |position| {
+            progress.finish(position);
+            (progress.done, progress.certain)
+        };
+        assert_eq!(finish(1), (1, 0));
+        assert_eq!(finish(3), (2, 0));
+        assert_eq!(finish(0), (3, 2));
+        assert_eq!(finish(0), (3, 2));
+        assert_eq!(finish(2), (4, 4));
+        assert_eq!(finish(4), (5, 5));
     }
 
     #[test]

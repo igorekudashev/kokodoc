@@ -35,7 +35,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Event, Key, Modifiers, MouseWheelUnit, PointerButton, Pos2, TouchPhase, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use eframe::egui_wgpu;
+use egui_kittest::{Harness, kittest::Queryable, wgpu::WgpuTestRenderer};
 use koko_pdf::App;
 use koko_pdf::settings::Settings;
 
@@ -59,6 +60,8 @@ fn main() {
         Some(file) => std::fs::read_to_string(file).unwrap(),
     };
     let theme = if dark { egui::Theme::Dark } else { egui::Theme::Light };
+    // The same as in the window; the harness would smooth pictures in its own way.
+    let options = egui_wgpu::RendererOptions { dithering: false, ..Default::default() };
     let mut harness = Harness::builder()
         .with_size(size)
         .with_pixels_per_point(scale)
@@ -66,7 +69,7 @@ fn main() {
         .with_max_steps(64)
         .with_step_dt(1.0 / 60.0)
         .allow_missing_glyphs()
-        .wgpu()
+        .renderer(WgpuTestRenderer::with_render_options(options))
         .build_eframe(|cc| App::new(&cc.egui_ctx, Vec::new(), Settings::in_memory()));
     let unexpected = std::env::temp_dir().join("koko-pdf-unexpected-print.pdf");
     harness.state_mut().prepare_print_output(unexpected);
@@ -159,7 +162,14 @@ fn main() {
             ["echo", ..] => println!("{}", line["echo".len()..].trim_start()),
             ["steps", n] => harness.run_steps(n.parse().unwrap()),
             ["shot", file] => {
-                let image = harness.render().expect("cannot render");
+                let mut image = harness.render().expect("cannot render");
+                let background = background(&harness);
+                for pixel in image.pixels_mut() {
+                    let rest = 255.0 - f32::from(pixel[3]);
+                    for (value, below) in pixel.0.iter_mut().zip(background) {
+                        *value = (f32::from(*value) + below * rest).round() as u8;
+                    }
+                }
                 if let Some(dir) = PathBuf::from(file).parent() {
                     let _ = std::fs::create_dir_all(dir);
                 }
@@ -347,6 +357,11 @@ fn copied(harness: &Harness<App>) -> Option<String> {
         egui::OutputCommand::CopyText(text) => Some(text.clone()),
         _ => None,
     })
+}
+
+/// The real window is filled with this color before anything is drawn, the harness leaves it transparent.
+fn background(harness: &Harness<App>) -> [f32; 4] {
+    eframe::App::clear_color(harness.state(), &harness.ctx.global_style().visuals)
 }
 
 /// Runs frames until all background work has arrived on screen; returns how long it took.

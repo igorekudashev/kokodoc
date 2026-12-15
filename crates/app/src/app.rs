@@ -664,8 +664,6 @@ impl App {
 
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        // Panels leave gaps of one pixel between them.
-        ui.painter().rect_filled(ctx.content_rect(), 0.0, ui.visuals().panel_fill);
         self.use_picked(&ctx);
         self.use_dropped(&ctx);
         let copied = self.clipboard.lock().unwrap().take();
@@ -800,7 +798,9 @@ impl App {
         match &status.phase {
             Phase::Ready => {}
             Phase::Opening => {
-                egui::CentralPanel::default().show(ui, |ui| ui.centered_and_justified(|ui| ui.spinner()));
+                egui::CentralPanel::default()
+                    .frame(Frame::new().inner_margin(8))
+                    .show(ui, |ui| ui.centered_and_justified(|ui| ui.spinner()));
                 return;
             }
             Phase::Failed(reason) => {
@@ -817,7 +817,7 @@ impl App {
         self.toolbar(ui, &status, &mut commands);
         if self.tabs[self.active].edit.active {
             let tab = &mut self.tabs[self.active];
-            let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(8, 4));
+            let frame = Frame::new().inner_margin(Margin::symmetric(8, 4));
             egui::Panel::top("edit-bar").exact_size(40.0).frame(frame).show(ui, |ui| {
                 ui.horizontal_centered(|ui| tab.edit.bar(ui, &tab.session, &mut commands));
             });
@@ -830,7 +830,7 @@ impl App {
         tab.follow_search();
 
         if let Some(panel) = tab.panel {
-            let frame = Frame::new().fill(ui.visuals().panel_fill);
+            let frame = Frame::new();
             let shown = egui::Panel::left("sidebar")
                 .frame(frame)
                 .resizable(true)
@@ -927,7 +927,7 @@ impl App {
     fn toolbar(&mut self, ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
         let focus_search = std::mem::take(&mut self.focus_search);
         let tab = &mut self.tabs[self.active];
-        let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(8, 5));
+        let frame = Frame::new().inner_margin(Margin::symmetric(8, 5));
         let free = status.busy.is_none();
         // Narrow windows do without buttons that have an equivalent elsewhere.
         let width = ui.available_width();
@@ -984,7 +984,7 @@ impl App {
     fn progress(&mut self, ui: &mut Ui, status: &Status) {
         if let Some(printing) = &status.printing {
             let (done, total) = printing.pages();
-            let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(12, 6));
+            let frame = Frame::new().inner_margin(Margin::symmetric(12, 6));
             egui::Panel::bottom("printing").frame(frame).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(format!("Печать: страница {} из {total}", (done + 1).min(total)));
@@ -1006,7 +1006,7 @@ impl App {
             return;
         }
         let tab = &self.tabs[self.active];
-        let frame = Frame::new().fill(ui.visuals().panel_fill).inner_margin(Margin::symmetric(12, 6));
+        let frame = Frame::new().inner_margin(Margin::symmetric(12, 6));
         egui::Panel::bottom("progress").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(messages::progress(busy.action));
@@ -1026,7 +1026,7 @@ impl App {
 
     fn welcome(&mut self, ui: &mut Ui) {
         let mut command = None;
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().inner_margin(8)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.14).max(16.0));
                 ui.label(RichText::new(icon::DOCUMENT).font(theme::icon_font(44.0)).color(theme::ACCENT));
@@ -1068,7 +1068,7 @@ impl App {
 
     fn failed(&mut self, ui: &mut Ui, status: &Status, reason: &str) {
         let mut close = false;
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().inner_margin(8)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.label(RichText::new(icon::WARNING).font(theme::icon_font(36.0)).color(theme::weak(ui)));
@@ -1088,7 +1088,7 @@ impl App {
 
     fn password(&mut self, ui: &mut Ui, file: &Path, wrong: bool) {
         let tab = &mut self.tabs[self.active];
-        egui::CentralPanel::default().show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::new().inner_margin(8)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.28);
                 ui.label(RichText::new(icon::LOCK).font(theme::icon_font(32.0)).color(theme::weak(ui)));
@@ -1192,6 +1192,12 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
 }
 
 impl eframe::App for App {
+    /// What the window is filled with before anything is drawn. The panels have no background of their own:
+    /// without a graphics card it is expensive to paint the same place twice.
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.dialogs.set_owner(frame);
         App::ui(self, ui);

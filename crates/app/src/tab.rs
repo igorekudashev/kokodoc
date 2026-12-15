@@ -21,8 +21,11 @@ pub struct Finder {
     pub search: Option<Arc<Search>>,
     /// The highlighted result.
     pub current: Option<Place>,
-    /// Jump to the first result as soon as it is found; the page the search started from.
-    jump_from: Option<usize>,
+    /// Jump to the closest result as soon as it is found.
+    jump: bool,
+    /// The page where the user began to look, and where the search has moved the view since. Every letter starts
+    /// a new search, but all of them from the same page, unless the user moves the view.
+    origin: Option<(usize, f64)>,
     /// The current result has to be scrolled into view once its position on the page is known.
     reveal: bool,
     pub scroll_list: bool,
@@ -186,6 +189,9 @@ impl Tab {
                     .id(egui::Id::unique("search"))
                     .desired_width(if wide { 190.0 } else { 110.0 }),
             );
+        if focus || field.gained_focus() {
+            finder.origin = None;
+        }
         if focus {
             field.request_focus();
             select_all_text(ui, &field, finder.text.chars().count());
@@ -209,34 +215,45 @@ impl Tab {
         // One letter matches almost everything; wait for the second one.
         let query = Query::new(&finder.text).filter(|_| finder.text.trim().chars().count() > 1);
         if let Some(query) = query {
-            let from = self.view.current_page();
+            let here = self.view.destination();
+            let from = match finder.origin {
+                Some((page, place)) if place == here => page,
+                _ => self.view.current_page(),
+            };
+            finder.origin = Some((from, here));
             finder.search = Some(self.session.search(query, from));
-            finder.jump_from = Some(from);
+            finder.jump = true;
             if self.panel.is_some() {
                 self.panel = Some(Panel::Search);
             }
         }
     }
 
-    /// Jumps to the first result once it is known.
+    /// Jumps to the closest result once it is known.
     pub fn follow_search(&mut self) {
-        if let (Some(from), Some(search)) = (self.finder.jump_from, self.finder.search.clone()) {
-            let wrapped = || if search.is_finished() { search.first_from(0) } else { None };
-            if let Some(place) = search.first_from(from).or_else(wrapped) {
+        let before = self.view.destination();
+        if let (true, Some(search)) = (self.finder.jump, self.finder.search.clone()) {
+            if let Some(place) = search.nearest() {
                 self.finder.current = Some(place);
-                self.finder.jump_from = None;
+                self.finder.jump = false;
                 self.finder.scroll_list = true;
                 self.show_hit();
             } else if search.is_finished() {
-                self.finder.jump_from = None;
+                self.finder.jump = false;
             }
         }
         if self.finder.reveal {
             self.reveal_hit();
         }
+        if let Some((_, place)) = &mut self.finder.origin
+            && *place == before
+        {
+            *place = self.view.destination();
+        }
     }
 
     pub fn step_hit(&mut self, forward: bool) {
+        self.finder.origin = None;
         let Some(search) = &self.finder.search else { return };
         let count = search.hit_count();
         if count == 0 {

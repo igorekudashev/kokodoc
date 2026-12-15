@@ -157,6 +157,11 @@ impl PageView {
         self.column.page_at(y, self.zoom)
     }
 
+    /// How far down the view is or is going to be; only for finding out whether it has been moved.
+    pub fn destination(&self) -> f64 {
+        self.y.destination()
+    }
+
     /// All pages that can be seen, at least partly, when a running animation has ended.
     pub fn visible_pages(&self) -> std::ops::Range<usize> {
         let top = self.y.destination();
@@ -364,8 +369,8 @@ impl PageView {
         }
 
         let painter = ui.painter_at(area);
-        painter.rect_filled(area, 0.0, theme::desk(ui));
         let visible = self.column.visible(self.y.offset, self.y.offset + f64::from(area.height()), self.zoom);
+        self.paint_desk(&painter, visible.clone(), theme::desk(ui));
 
         // While the zoom changes, old pictures are stretched; drawing every step would be wasted work.
         let now = ui.input(|i| i.time);
@@ -389,19 +394,20 @@ impl PageView {
         for page in visible.clone() {
             let entry = self.pages.entries[page];
             let rect = self.page_rect(page);
-            painter.rect_filled(rect, 0.0, Color32::WHITE);
-            cache.paint(&painter.with_clip_rect(rect.intersect(area)), &entry, rect, scale, Spot::Main);
-            painter.rect_stroke(rect, 0.0, border, StrokeKind::Outside);
-            if !cache.has_page(&entry) {
-                self.placeholder(&painter, renderer, page, entry.key, rect);
-            }
             let part = rect.intersect(area);
             let in_pixels = |p: Pos2| ((p - rect.min) / self.zoom * scale).to_pos2();
             let part = Rect::from_min_max(in_pixels(part.min), in_pixels(part.max));
             let needed = cache.needed(session.id(), renderer, &entry, scale, part);
-            if needed.iter().all(|(_, missing)| !missing) && self.sharp_zoom == self.zoom {
+            let is_sharp = needed.iter().all(|(_, missing)| !missing) && self.sharp_zoom == self.zoom;
+            if is_sharp {
                 cache.drop_outdated(entry.key, scale);
                 cache.is_complete(&entry, Spot::Main);
+            }
+            let clipped = painter.with_clip_rect(rect.intersect(area));
+            cache.paint(&clipped, &entry, rect, scale, Spot::Main, is_sharp);
+            painter.rect_stroke(rect, 0.0, border, StrokeKind::Outside);
+            if !cache.has_page(&entry) {
+                self.placeholder(&painter, renderer, page, entry.key, rect);
             }
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
@@ -446,6 +452,28 @@ impl PageView {
             wanted.extend(needed.into_iter().filter(|(_, missing)| *missing).map(|(id, _)| id));
         }
         wanted
+    }
+
+    /// Fills what the pages leave free.
+    fn paint_desk(&self, painter: &egui::Painter, visible: std::ops::Range<usize>, color: Color32) {
+        let area = self.area;
+        let mut y = area.top();
+        let fill = |x0: f32, x1: f32, y0: f32, y1: f32| {
+            if x1 > x0 && y1 > y0 {
+                painter.rect_filled(Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), 0.0, color);
+            }
+        };
+        for page in visible {
+            // A little goes below the edges of the page, which are not always at whole pixels.
+            let page = self.page_rect(page).shrink(1.5);
+            let bottom = page.bottom().min(area.bottom());
+            fill(area.left(), area.right(), y, page.top());
+            let top = page.top().max(area.top());
+            fill(area.left(), page.left(), top, bottom);
+            fill(page.right(), area.right(), top, bottom);
+            y = bottom.max(y);
+        }
+        fill(area.left(), area.right(), y, area.bottom());
     }
 
     fn zooming(&self, ui: &Ui) -> bool {

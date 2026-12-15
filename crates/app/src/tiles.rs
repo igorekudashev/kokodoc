@@ -180,11 +180,20 @@ impl TileCache {
         result
     }
 
-    /// Paints everything that is known about the page; pictures closest to the wanted scale end up on top.
-    pub fn paint(&mut self, painter: &Painter, page: &PageEntry, rect: Rect, scale: f32, spot: Spot) {
+    /// Paints the page as well as it is known. `is_sharp`: all pictures of this scale are there; then only they
+    /// are painted. Otherwise everything is, and pictures closest to the wanted scale end up on top.
+    ///
+    /// Every pixel is painted as few times as possible: without a graphics card that takes most of the time.
+    pub fn paint(&mut self, painter: &Painter, page: &PageEntry, rect: Rect, scale: f32, spot: Spot, is_sharp: bool) {
         let mut ids = self.by_page.get(&page.key).cloned().unwrap_or_default();
         let difference = |id: &TileId| (id.scale() / scale).ln().abs();
-        if let Some(old) = self.stand_in(page, spot) {
+        let covers_page = |id: &TileId| {
+            let size = [page.width * id.scale(), page.height * id.scale()];
+            id.x == 0 && id.y == 0 && id.width as f32 + 1.0 > size[0] && id.height as f32 + 1.0 > size[1]
+        };
+        if is_sharp {
+            ids.retain(|id| id.scale() == scale);
+        } else if let Some(old) = self.stand_in(page, spot) {
             // Coarse pictures of the new version would hide sharp ones of the old.
             ids.retain(|id| id.scale() > 0.9 * scale);
             ids.extend(&self.by_page[&old]);
@@ -193,6 +202,12 @@ impl TileCache {
             });
         } else {
             ids.sort_by(|a, b| difference(b).total_cmp(&difference(a)));
+        }
+        // What is below a picture of the whole page cannot be seen.
+        match ids.iter().rposition(covers_page) {
+            Some(at) => drop(ids.drain(..at)),
+            None if is_sharp => {}
+            None => drop(painter.rect_filled(rect, 0.0, Color32::WHITE)),
         }
         for id in ids {
             // Map pixels of the tile's own scale to the page rectangle on screen.
