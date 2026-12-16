@@ -148,6 +148,8 @@ pub struct FontEntry {
 
 #[derive(Clone, Debug)]
 pub struct PlacedImage {
+    /// The matching face and outline of a tagged diagram shadow, if any.
+    pub(super) backdrop: Option<Box<super::backdrop::Backdrop>>,
     pub scope: usize,
     pub range: Range<usize>,
     /// Resource name; `None` for an inline image.

@@ -9,6 +9,7 @@
 //! * [`edit`] rewrites the affected operations and leaves the rest of the page untouched;
 //! * [`pictures`] does the same for images.
 
+mod backdrop;
 pub mod blocks;
 pub mod edit;
 pub mod fonts;

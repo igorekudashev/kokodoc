@@ -32,6 +32,7 @@ pub enum Op {
     Restore,
     Concat,
     ExtGState,
+    LineWidth,
     // paths
     MoveTo,
     LineTo,
@@ -82,6 +83,7 @@ fn op_from_bytes(b: &[u8]) -> Op {
         b"Q" => Op::Restore,
         b"cm" => Op::Concat,
         b"gs" => Op::ExtGState,
+        b"w" => Op::LineWidth,
         b"m" => Op::MoveTo,
         b"l" => Op::LineTo,
         b"c" => Op::CurveTo,

@@ -416,6 +416,124 @@ const BLUE: [u8; 3] = [30, 60, 220];
 const GREEN: [u8; 3] = [0, 160, 0];
 const WHITE: [u8; 3] = [255; 3];
 
+/// Diagram test data: a soft-masked shadow, a tagged face and an independent caption.
+/// The same image occurs twice. The second face inherits the first one's colour and line width.
+fn diagram(name: &str, mask: bool, path: &str, border: &str) -> PathBuf {
+    let dst = temp(name);
+    let mut content = "0.5 G 1 w 1 800 m 1 810 l S\n".repeat(16_000);
+    let panel = format!(
+        "/Artifact BMC q 0 0 595 842 re W* n 120 0 0 50 40 692 cm /Sh Do Q EMC
+        /P <</MCID 3>> BDC {path} f* 2 J 0 j 2 M {border} S EMC "
+    );
+    content += "1 0 0 rg 0.3 G 0.25 w ";
+    content += &panel;
+    content += "q 1 0 0 1 220 0 cm ";
+    content += &panel;
+    content += "Q 10 10 20 20 re f 0 g BT /F1 12 Tf 1 0 0 1 52 716 Tm (Caption) Tj ET";
+    let doc = build(&[([595.0, 842.0], content)]);
+    let dict = common::dict(
+        &doc,
+        &[
+            ("Type", doc.new_name("XObject").unwrap()),
+            ("Subtype", doc.new_name("Image").unwrap()),
+            ("Width", doc.new_int(1).unwrap()),
+            ("Height", doc.new_int(1).unwrap()),
+            ("BitsPerComponent", doc.new_int(8).unwrap()),
+            ("ColorSpace", doc.new_name("DeviceGray").unwrap()),
+        ],
+    );
+    if mask {
+        let alpha = doc.add_stream(&[80], Some(&dict.copy().unwrap()), false).unwrap();
+        dict.set("SMask", &alpha).unwrap();
+    }
+    let shadow = doc.add_stream(&[100], Some(&dict), false).unwrap();
+    let xobjects = common::dict(&doc, &[("Sh", shadow)]);
+    doc.page_object(0).unwrap().get("Resources").unwrap().set("XObject", &xobjects).unwrap();
+    save(&doc, &dst, None);
+    dst
+}
+
+#[test]
+fn diagram_face_moves_with_its_shadow_and_survives_saving() {
+    let rect = "43 697 113 43 re";
+    let path = diagram("content-shadow.pdf", true, rect, rect);
+    let doc = Opened::file(&path);
+    let before = doc.draw_scaled(0, 1.0);
+    let (key, found) = objects(&doc, 0, Grouping::Lines);
+    let page = doc.ids()[0];
+    let place = found.pictures[0].matrix.then(&Matrix::translate(0.0, 120.0));
+    doc.session.draft_picture(page, key, 0, place, 1);
+    assert_eq!(wait_draft(&doc, 1).problem, None);
+    let layers = doc.session.status().pages.entries[0].layers.expect("separate drag preview");
+    let preview = draw_layers(&doc, &layers);
+    let pixel = |pixels: &[u8], x: usize, y: usize| -> [u8; 3] {
+        let start = 4 * (595 * y + x);
+        pixels[start..start + 3].try_into().unwrap()
+    };
+    let red = [255, 0, 0];
+    assert_eq!(pixel(&preview, 90, 235), red);
+    assert_eq!(pixel(&preview, 90, 115), WHITE);
+    doc.session.finish_draft(true);
+    doc.settle();
+    let moved = doc.draw_scaled(0, 1.0);
+    assert_eq!(pixel(&moved, 90, 235), red);
+    assert_eq!(pixel(&moved, 90, 115), WHITE);
+    assert_eq!(pixel(&moved, 300, 115), red);
+    assert_eq!(pixel(&moved, 20, 822), red);
+    for y in 0..842 {
+        for x in 0..595 {
+            if !(38..162).contains(&x) || !((98..152).contains(&y) || (218..272).contains(&y)) {
+                assert_eq!(pixel(&before, x, y), pixel(&moved, x, y), "outside the changed block at {x},{y}");
+            }
+        }
+    }
+    doc.session.undo();
+    doc.settle();
+    assert_eq!(doc.keys()[0], key);
+    assert_eq!(doc.draw_scaled(0, 1.0), before);
+    doc.session.redo();
+    doc.session.save();
+    doc.settle();
+    let reopened = Opened::file(&path);
+    assert_eq!(reopened.draw_scaled(0, 1.0), moved);
+    let (key, found) = objects(&reopened, 0, Grouping::Lines);
+    assert_eq!(found.texts[0].lines[0].origin, Point::new(52.0, 126.0));
+    let place = found.pictures[0].matrix.then(&Matrix::translate(150.0, 0.0));
+    reopened.session.place_picture(reopened.ids()[0], key, 0, place);
+    reopened.settle();
+    let img = reopened.draw_scaled(0, 1.0);
+    assert_eq!(pixel(&img, 90, 235), WHITE);
+    assert_eq!(pixel(&img, 240, 235), red);
+    reopened.session.remove_picture(reopened.ids()[0], reopened.keys()[0], 0);
+    reopened.settle();
+    let img = reopened.draw_scaled(0, 1.0);
+    assert_eq!(pixel(&img, 240, 235), WHITE);
+    assert_eq!(pixel(&img, 300, 115), red);
+    assert_eq!(pixel(&img, 20, 822), red);
+}
+
+#[test]
+fn only_matching_tagged_paths_belong_to_a_diagram_shadow() {
+    let rect = "43 697 113 43 re";
+    let diamond = "100 740 m 156 718 l 100 697 l 43 718 l 100 740 l h";
+    for (name, mask, path, outline, moves) in [
+        ("diamond", true, diamond, diamond, true),
+        ("opaque", false, rect, rect, false),
+        ("distinct", true, rect, "48 700 100 40 re", false),
+        ("unrelated", true, "70 700 36 30 re", "70 700 36 30 re", false),
+    ] {
+        let file = diagram(&format!("content-shadow-{name}.pdf"), mask, path, outline);
+        let doc = Opened::file(&file);
+        let (key, found) = objects(&doc, 0, Grouping::Lines);
+        let place = found.pictures[1].matrix.then(&Matrix::translate(0.0, 120.0));
+        doc.session.place_picture(doc.ids()[0], key, 1, place);
+        doc.settle();
+        let red = [255, 0, 0];
+        assert_eq!(color_at(&doc, 0, 310.0, 126.0), if moves { WHITE } else { red }, "{name}");
+        assert_eq!(color_at(&doc, 0, 310.0, 246.0) == red, moves, "{name}");
+    }
+}
+
 #[test]
 fn pictures_are_added_moved_replaced_and_removed() {
     let path = sample("content-pictures.pdf");

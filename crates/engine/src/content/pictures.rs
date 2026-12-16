@@ -51,7 +51,15 @@ impl Editor {
     ) -> Result<()> {
         let image = &page.images[number];
         let draw = page.scopes[image.scope].data[image.range.clone()].to_vec();
-        let edits = self.redrawn(page, image, place, &draw)?;
+        let mut edits = self.redrawn(page, image, place, &draw)?;
+        if let Some(face) = &image.backdrop {
+            let movement = face
+                .parent
+                .then(&image.matrix.invert().ok_or_else(degenerate)?)
+                .then(place)
+                .then(&face.parent.invert().ok_or_else(degenerate)?);
+            face.move_with(&mut edits, &movement);
+        }
         self.write_scope(doc, index, page, image.scope, edits)
     }
 
@@ -67,7 +75,10 @@ impl Editor {
     ) -> Result<()> {
         let image = &page.images[number];
         let name = self.picture_name(doc, page, image.scope, picture)?;
-        let edits = self.redrawn(page, image, place, format!("/{name} Do").as_bytes())?;
+        let mut edits = self.redrawn(page, image, place, format!("/{name} Do").as_bytes())?;
+        if let Some(face) = &image.backdrop {
+            face.remove(&mut edits);
+        }
         self.write_scope(doc, index, page, image.scope, edits)?;
         forget_picture(doc, page, number)
     }
@@ -83,12 +94,22 @@ impl Editor {
     ) -> Result<DisplayList> {
         let image = &page.images[number];
         let draw = &page.scopes[image.scope].data[image.range.clone()];
-        doc.content_list(&drawn_with(place, draw), &scope_resources(doc, page, image.scope)?, to_view)
+        let mut drawn = drawn_with(place, draw);
+        if let Some(face) = &image.backdrop {
+            let at = face.parent.then(&image.matrix.invert().ok_or_else(degenerate)?).then(place);
+            drawn.push(b' ');
+            drawn.extend(drawn_with(&at, &face.preview));
+        }
+        doc.content_list(&drawn, &scope_resources(doc, page, image.scope)?, to_view)
     }
 
     pub fn remove_picture(&mut self, doc: &Document, index: usize, page: &PageModel, number: usize) -> Result<()> {
         let image = &page.images[number];
-        self.write_scope(doc, index, page, image.scope, vec![(image.range.clone(), Vec::new())])?;
+        let mut edits = vec![(image.range.clone(), Vec::new())];
+        if let Some(face) = &image.backdrop {
+            face.remove(&mut edits);
+        }
+        self.write_scope(doc, index, page, image.scope, edits)?;
         forget_picture(doc, page, number)
     }
 

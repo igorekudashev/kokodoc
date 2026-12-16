@@ -72,6 +72,7 @@ struct State {
     render_mode: i32,
     fill: ColorState,
     stroke: ColorState,
+    line_width: f32,
 }
 
 #[derive(Clone)]
@@ -117,6 +118,7 @@ impl State {
             render_mode: 0,
             fill: ColorState { color: Color { code: Arc::from(&b"0 g"[..]), rgb: [0; 3] }, ..ColorState::black() },
             stroke: ColorState { color: Color { code: Arc::from(&b"0 G"[..]), rgb: [0; 3] }, ..ColorState::black() },
+            line_width: 1.0,
         }
     }
 }
@@ -197,6 +199,7 @@ impl<'d> Interpreter<'d> {
                     }
                 }
                 Op::Concat => s.ctm = Matrix::new(num(0), num(1), num(2), num(3), num(4), num(5)).then(&s.ctm),
+                Op::LineWidth => s.line_width = num(0),
                 Op::ExtGState => {
                     // /Font inside a graphics state dictionary is rare but legal.
                     let font = name(0)
@@ -393,7 +396,7 @@ impl<'d> Interpreter<'d> {
                     let Some(n) = name(0) else { continue };
                     let Some(object) = xobjects.as_ref().and_then(|x| x.get(n)) else { continue };
                     if object.get("Subtype").is_some_and(|t| t.is_name("Image")) {
-                        self.image(scope, range, Some(n.to_owned()), object.number(), &s, &mut stack);
+                        self.image(scope, range, Some((n, &object)), &s, &mut stack);
                     } else if object.get("Subtype").is_some_and(|t| t.is_name("Form")) {
                         if let Some(top) = stack.last_mut() {
                             top.paints += 2; // never a lone image
@@ -402,7 +405,7 @@ impl<'d> Interpreter<'d> {
                         self.form(scope, range, n, &object, resources.as_ref(), &s, active_forms);
                     }
                 }
-                Op::InlineImage => self.image(scope, range, None, None, &s, &mut stack),
+                Op::InlineImage => self.image(scope, range, None, &s, &mut stack),
                 Op::BeginMarked | Op::EndMarked | Op::Other => {}
             }
         }
@@ -456,16 +459,42 @@ impl<'d> Interpreter<'d> {
         &mut self,
         scope: usize,
         range: std::ops::Range<usize>,
-        name: Option<String>,
-        object: Option<i32>,
+        source: Option<(&str, &Obj<'_>)>,
         s: &State,
         stack: &mut [Saved],
     ) {
+        let name = source.map(|(n, _)| n.to_owned());
+        let object = source.and_then(|(_, obj)| obj.number());
+        let backdrop = stack.last().filter(|saved| saved.paints == 0).and_then(|saved| {
+            let outer = &saved.state;
+            let data = &self.model.scopes[scope].data;
+            let mut face = super::backdrop::Backdrop::find(data, range.end, s.ctm, outer.ctm)?;
+            if !source?.1.get("SMask")?.is_stream() {
+                return None;
+            }
+            // A colour or line width may be inherited from the preceding diagram block.
+            let mut preview = outer.fill.color.code.to_vec();
+            preview.push(b' ');
+            preview.extend_from_slice(&outer.stroke.color.code);
+            preview.extend_from_slice(format!(" {} w ", outer.line_width).as_bytes());
+            preview.append(&mut face.preview);
+            face.preview = preview;
+            Some(Box::new(face))
+        });
         if let Some(top) = stack.last_mut() {
             top.paints += 1;
         }
         let block = self.open_blocks(stack);
-        self.model.images.push(PlacedImage { scope, range, name, object, matrix: s.ctm, clip: s.clip, block });
+        self.model.images.push(PlacedImage {
+            scope,
+            range,
+            name,
+            object,
+            matrix: s.ctm,
+            clip: s.clip,
+            block,
+            backdrop,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
