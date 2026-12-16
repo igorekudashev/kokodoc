@@ -174,14 +174,14 @@ impl Typing {
         self.chars.is_empty()
     }
 
-    /// Start of the first baseline before the change, moved along with the text.
-    pub fn origin(&self) -> Point {
+    /// Origin in the coordinate system of the last layout. Movement since then is applied to the entire frame.
+    pub fn layout_origin(&self) -> Point {
         let start = match (&self.original, &self.target) {
             (Some(text), _) if !text.lines.is_empty() => text.lines[0].origin,
             (_, TextTarget::New { at }) => *at,
             _ => Point::default(),
         };
-        Point::new(start.x + self.shape.offset.x, start.y + self.shape.offset.y)
+        Point::new(start.x + self.lines_offset.x, start.y + self.lines_offset.y)
     }
 
     pub fn shape(&self) -> Shape {
@@ -203,6 +203,12 @@ impl Typing {
     /// How far the text has been moved since the lines were laid out.
     pub fn ahead(&self) -> Point {
         Point::new(self.shape.offset.x - self.lines_offset.x, self.shape.offset.y - self.lines_offset.y)
+    }
+
+    /// Maps the pointer back to the last layout while a newer one is being prepared.
+    pub fn in_layout(&self, p: Point) -> Point {
+        let ahead = self.ahead();
+        Point::new(p.x - ahead.x, p.y - ahead.y)
     }
 
     // ---- versions ----
@@ -288,6 +294,7 @@ impl Typing {
 
     /// Place between two characters closest to a point on the page.
     pub fn index_at(&self, p: Point) -> usize {
+        let p = self.in_layout(p);
         let distance = |line: &TextLine| {
             let y = line.to_local(p).y;
             (y - line.ascent).max(line.descent - y).max(0.0)
@@ -649,6 +656,28 @@ mod tests {
         assert_eq!(t.index_at(Point::new(23.0, 2.0)), 2);
         assert_eq!(t.index_at(Point::new(500.0, 100.0)), 19);
         assert_eq!((t.word_at(5), t.line_at(15)), (4..7, 13..19));
+    }
+
+    #[test]
+    fn a_drag_moves_the_column_and_caret_together_even_before_the_reply() {
+        let mut t = typing("first\nsecond");
+        let offset = Point::new(120.0, 40.0);
+        let shape = Shape { wraps: true, offset, ..t.shape() };
+        t.change_shape(shape, true, 1.0);
+        let point = Point::new(140.0, 54.0);
+        let check = |t: &Typing| {
+            assert_eq!(t.lines()[0].to_local(t.layout_origin()).x, 0.0);
+            assert_eq!(t.index_at(point), 8);
+        };
+        check(&t);
+        let (_, number) = t.take_request().unwrap();
+        let mut lines = t.lines().to_vec();
+        for line in &mut lines {
+            line.origin.x += offset.x;
+            line.origin.y += offset.y;
+        }
+        t.receive(&Draft { number, lines, offset, ..Draft::default() });
+        check(&t);
     }
 
     #[test]

@@ -218,7 +218,9 @@ impl EditMode {
             Some(_) => self.typing.as_ref().map(|t| t.page),
             None => None,
         };
-        let at = response.interact_pointer_pos().filter(|_| response.dragged_by(PointerButton::Primary));
+        // A final pointer move and the release can arrive in the same frame.
+        let moving = response.dragged_by(PointerButton::Primary) || response.drag_stopped_by(PointerButton::Primary);
+        let at = response.interact_pointer_pos().filter(|_| moving);
         if let (Some(at), Some(page)) = (at, page.and_then(|page| status.pages.index_of_id(page))) {
             let (now, free) = ui.input(|i| (i.time, i.modifiers.shift));
             self.drag(session, status, view.locate_on(page, at), now, free);
@@ -467,16 +469,24 @@ impl EditMode {
             self.picture = None;
         }
 
+        let place = Place { ui, view };
         if let Some((page, at)) = self.wanted
             && let Some((number, ..)) = objects.iter().find(|(_, id, ..)| *id == page)
         {
             self.wanted = None;
             if let Some((_, Hit::Text(index))) = hit(&objects, *number, at, view.zoom()) {
                 self.begin_text(&objects, *number, index, at);
+                // On big pages the press on the grip can arrive before the text model is ready.
+                if response.is_pointer_button_down_on()
+                    && let Some(start) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_down()))
+                    && let Some(drag @ Gesture::MoveText { .. }) =
+                        self.text_gesture(&place, status, start, view.locate_on(*number, start))
+                {
+                    self.gesture = Some(drag);
+                }
             }
         }
 
-        let place = Place { ui, view };
         let at = response.interact_pointer_pos().or(response.hover_pos());
         let hovered = at.filter(|_| response.contains_pointer()).and_then(|p| view.locate(p));
         let faint = Stroke::new(1.0, ACCENT.gamma_multiply(0.28));
@@ -487,10 +497,17 @@ impl EditMode {
         let free = self.gesture.is_none() && !self.adding_text;
         let target = hovered.filter(|_| free).and_then(|(page, p)| hit(&objects, page, p, view.zoom()));
         for (page, _, _, found) in &objects {
+            // A zoomed diagram can have thousands of labels outside the current view. Skip these before
+            // looking through pictures for occlusion or allocating any outline shapes.
+            let clip = painter.clip_rect().expand(2.0);
+            let min = view.locate_on(*page, clip.min);
+            let max = view.locate_on(*page, clip.max);
+            let visible = kokodoc_engine::pdf::Rect::new(min.x, min.y, max.x, max.y).expand(3.0);
             for (i, text) in found.texts.iter().enumerate() {
-                let hidden =
-                    |c: &&Picture| covers(c, text) && c.visible.intersect(&text.quad.bounds()) == text.quad.bounds();
-                if found.pictures.iter().any(|c| hidden(&c)) {
+                let bounds = text.quad.bounds();
+                if bounds.intersect(&visible).is_empty()
+                    || found.pictures.iter().any(|c| c.visible.intersect(&bounds) == bounds && covers(c, text))
+                {
                     continue;
                 }
                 let is_target = target == Some((*page, Hit::Text(i)));
@@ -498,8 +515,12 @@ impl EditMode {
                 outline(painter, place.quad(*page, &quad), if is_target { strong } else { faint });
             }
             for (i, picture) in found.pictures.iter().enumerate() {
+                let quad = picture.quad();
+                if quad.bounds().intersect(&visible).is_empty() {
+                    continue;
+                }
                 let is_target = target == Some((*page, Hit::Picture(i)));
-                outline(painter, place.quad(*page, &picture.quad()), if is_target { strong } else { faint });
+                outline(painter, place.quad(*page, &quad), if is_target { strong } else { faint });
             }
         }
 
@@ -597,7 +618,7 @@ impl EditMode {
             let size = typing.base().size;
             let line = TextLine {
                 chars: 0..0,
-                origin: typing.origin(),
+                origin: typing.layout_origin(),
                 dir: Point::new(1.0, 0.0),
                 edges: vec![0.0],
                 ascent: 0.9 * size,
@@ -616,23 +637,18 @@ impl EditMode {
         }
         if typing.shape().wraps {
             let shape = typing.shape();
-            let start = self.column_start(first);
+            let start = first.to_local(typing.layout_origin()).x;
             area.extend_with(pos2(start + shape.left, area.center().y));
             area.extend_with(pos2(start + shape.right, area.center().y));
         }
         Some((first.clone(), area))
     }
 
-    /// Position of the text's own zero, from which its column is measured, along the first line.
-    fn column_start(&self, first: &TextLine) -> f32 {
-        self.typing.as_ref().map_or(0.0, |t| first.to_local(t.origin()).x)
-    }
-
     fn show_typing(&self, place: &Place, painter: &Painter, status: &Status) {
         let Some(typing) = &self.typing else { return };
         let Some(page) = status.pages.index_of_id(typing.page) else { return };
         let Some((line, area)) = self.text_frame() else { return };
-        let ahead = if is_lifted(status, typing.page) { typing.ahead() } else { Point::default() };
+        let ahead = typing.ahead();
         let ahead = vec2(ahead.x, ahead.y) * place.view.zoom();
         let painter = &painter.clone();
         let rect = place.view.page_rect(page).translate(ahead);
@@ -679,6 +695,8 @@ impl EditMode {
         let typing = self.typing.as_ref()?;
         let page = status.pages.index_of_id(typing.page)?;
         let (line, area) = self.text_frame()?;
+        let ahead = typing.ahead();
+        let at = at - vec2(ahead.x, ahead.y) * place.view.zoom();
         let pad = 4.0 / place.view.zoom();
         let area = area.expand(pad);
         if self.widen_grip(place, page, &line, &area).distance(at) < GRAB + 3.0 {
@@ -688,7 +706,7 @@ impl EditMode {
         if self.move_grip(place, page, &line, &area).distance(at) < 12.0 {
             return Some(move_text);
         }
-        let local = line.to_local(p);
+        let local = line.to_local(typing.in_layout(p));
         let local = pos2(local.x, local.y);
         let border = GRAB / place.view.zoom();
         let on_border = area.expand(border).contains(local) && !area.shrink(pad * 0.6).contains(local);
@@ -853,8 +871,6 @@ impl EditMode {
     }
 
     fn drag(&mut self, session: &Session, status: &Status, p: Point, now: f64, free: bool) {
-        let frame = self.text_frame();
-        let start = frame.as_ref().map_or(0.0, |(line, _)| self.column_start(line));
         match &mut self.gesture {
             Some(Gesture::Select) => {
                 if let Some(typing) = &mut self.typing {
@@ -871,10 +887,15 @@ impl EditMode {
                 }
             }
             Some(Gesture::Widen { moved }) => {
-                let (Some(typing), Some((line, _))) = (&mut self.typing, frame) else { return };
+                let Some(typing) = &mut self.typing else { return };
                 let shape = typing.shape();
-                let right = line.to_local(p).x - start;
-                let right = right.max(shape.left + 3.0 * line.ascent);
+                let point = typing.in_layout(p);
+                let start = typing.layout_origin();
+                let (right, ascent) = match typing.lines().first() {
+                    Some(line) => (line.to_local(point).x - line.to_local(start).x, line.ascent),
+                    None => (point.x - start.x, 0.9 * typing.base().size),
+                };
+                let right = right.max(shape.left + 3.0 * ascent);
                 typing.change_shape(Shape { right, wraps: true, ..shape }, !*moved, now);
                 *moved = true;
             }
@@ -1006,7 +1027,11 @@ fn hit(
         let b = q.bounds();
         b.width() * b.height()
     };
-    let texts = found.texts.iter().enumerate().filter(|(_, t)| expanded(&t.quad, reach).contains(p));
+    let texts = found
+        .texts
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.quad.bounds().expand(2.0 * reach).contains(p) && expanded(&t.quad, reach).contains(p));
     let text = texts.min_by(|(_, a), (_, b)| area(&a.quad).total_cmp(&area(&b.quad)));
     let pictures = found.pictures.iter().enumerate().filter(|(_, c)| c.quad().contains(p) && c.visible.contains(p));
     let picture = pictures.max_by_key(|(_, c)| c.order);
