@@ -4,7 +4,7 @@ use super::{Change, Kind, Scene, Shape, package::Package, text::Fonts};
 use crate::{
     objects::Draft,
     pages::{Layers, PageEntry, PageId, PageKey, PageTable, Thing},
-    print::{PrintJob, PrintProgress, print_lists},
+    print::{PrintJob, print_snapshot},
     safety::{Mutex, guarded},
     session::{Action, Busy, Command, Notice, Phase, Session, Shared},
 };
@@ -348,29 +348,8 @@ impl Worker {
     }
     fn print(&self, job: PrintJob) {
         let scenes = self.scenes.clone();
-        let pages = self
-            .pages
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| job.pages.contains(&e.id).then_some(i))
-            .collect::<Vec<_>>();
-        let progress = Arc::new(PrintProgress::default());
-        let title = self.path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let shared = self.shared.clone();
-        shared.update(|s| s.printing = Some(progress.clone()));
-        std::thread::spawn(move || {
-            let result = guarded(|| {
-                print_lists(&pages, &title, job, &progress, |i| {
-                    Ok((scenes[i].list(None)?, [scenes[i].width, scenes[i].height]))
-                })
-            });
-            shared.update(|s| s.printing = None);
-            match result {
-                Ok(()) => shared.notify(Notice::Printed(pages.len())),
-                Err(e) if e.message == "printing was cancelled" || e.message.ends_with("(Windows error 1223)") => {}
-                Err(e) => shared.notify(Notice::Failed(Action::Print, e.message)),
-            }
+        print_snapshot(&self.shared, &self.pages, &self.path, job, move |i| {
+            Ok((scenes[i].list(None)?, [scenes[i].width, scenes[i].height]))
         });
     }
     fn execute(&mut self, command: Command) -> Result<()> {

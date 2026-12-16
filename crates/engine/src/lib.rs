@@ -4,6 +4,7 @@
 //! * `actor`, [`edits`], `save`, `rescue` - the document thread: history, page operations, writing files,
 //!   damaged files;
 //! * [`vsdx`] - native Visio scenes, editing, reading and writing the document package;
+//! * [`docx`] - WordprocessingML, pagination and native editing;
 //! * `drafts` - changing what is on a page while the user watches;
 //! * [`objects`] - what can be edited on a page, for the interface;
 //! * [`images`] - picture files as contents of a document;
@@ -23,6 +24,7 @@ mod actor;
 pub mod attachments;
 pub mod batch;
 pub mod content;
+pub mod docx;
 mod drafts;
 pub mod edits;
 mod fieldlook;
@@ -30,6 +32,7 @@ pub mod forms;
 pub mod images;
 pub mod limits;
 pub mod objects;
+mod opc;
 pub mod pages;
 pub mod print;
 pub mod printer;

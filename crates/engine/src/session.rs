@@ -164,6 +164,7 @@ type Task = Box<dyn FnOnce(&Document, &PageTable) + Send>;
 type PageTask = Box<dyn FnOnce(Option<(&Document, usize)>, &dyn Fn(usize) -> Option<PageId>) + Send>;
 
 pub(crate) enum Command {
+    Word(crate::docx::Input),
     Diagram(PageId, Box<crate::vsdx::Change>),
     Lift(Option<(PageId, u32)>),
     PreviewLabel(PageId, u32, String, u64),
@@ -198,6 +199,7 @@ impl Command {
     /// What to call the command when something goes wrong.
     pub fn action(&self) -> Option<Action> {
         Some(match self {
+            Self::Word(_) => Action::EditText,
             Self::Diagram(_, change) => change.action(),
             Self::PreviewLabel(..) => Action::EditText,
             Self::Lift(_) | Self::Barrier(_) => return None,
@@ -217,6 +219,7 @@ impl Command {
 }
 
 pub struct Shared {
+    pub(crate) word: Option<Box<crate::docx::Word>>,
     pub(crate) diagrams: Option<Box<crate::vsdx::Diagrams>>,
     pub id: u64,
     pub readers: Readers,
@@ -247,13 +250,17 @@ impl Shared {
     }
 
     pub(crate) fn send(&self, command: Command) {
+        if let Some(word) = &self.word {
+            word.queued(&command);
+        }
         let _ = self.commands.send(command);
     }
 
     pub fn status(&self) -> Status {
         // A worker publishes the changed status before lowering the pending count.
         // Check the count first so a Save or Close immediately after an edit cannot miss both.
-        let pending = self.diagrams.as_ref().is_some_and(|d| d.pending());
+        let pending =
+            self.diagrams.as_ref().is_some_and(|d| d.pending()) || self.word.as_ref().is_some_and(|w| w.changing());
         let mut status = self.status.lock().clone();
         if pending {
             status.modified = true;
@@ -263,6 +270,11 @@ impl Shared {
 
     pub fn renderer(&self) -> &Renderer {
         &self.renderer
+    }
+
+    /// Internal hyperlinks may point to different pages after Word repaginates.
+    pub(crate) fn invalidate_links(&self) {
+        self.details.lock().retain(|_, d| matches!(d,Details::Ready(p) if p.links.is_empty()));
     }
 
     /// Makes the user interface look at the new state.
@@ -432,7 +444,9 @@ impl Session {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let (commands, receiver) = channel();
         let diagram = path.as_deref().is_some_and(crate::vsdx::is_vsdx);
+        let docx = path.as_deref().is_some_and(crate::docx::is_docx);
         let shared = Arc::new(Shared {
+            word: docx.then(Box::default),
             diagrams: diagram.then(Box::default),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             readers: Readers::default(),
@@ -471,6 +485,7 @@ impl Session {
             .name("document".into())
             .stack_size(16 << 20)
             .spawn(move || match path {
+                Some(path) if docx => crate::docx::run(actor, &receiver, path),
                 Some(path) if diagram => crate::vsdx::run(actor, &receiver, path),
                 path => Actor::run(actor, &receiver, path, files),
             })
@@ -662,8 +677,7 @@ impl Session {
         objects.insert((page, grouping), Objects::Loading);
         drop(objects);
         let shared = self.shared.clone();
-        let task: PageTask = Box::new(move |found, _| {
-            let read = found.map(|(doc, index)| PageObjects::read(doc, index, grouping).unwrap_or_default());
+        let finish = move |read: Option<PageObjects>| {
             let mut all = shared.objects.lock();
             match read {
                 Some(read) => all.insert((page, grouping), Objects::Ready(Arc::new(read))),
@@ -671,8 +685,20 @@ impl Session {
             };
             drop(all);
             (shared.wake)();
-        });
-        self.shared.read_page(page, task);
+        };
+        if let Some(word) = &self.shared.word {
+            let snapshot = word.page(page);
+            self.shared.renderer.spawn_background(move || {
+                finish(snapshot.map(|p| guarded(|| Ok(p.objects(grouping))).unwrap_or_default()));
+            });
+        } else {
+            self.shared.read_page(
+                page,
+                Box::new(move |found, _| {
+                    finish(found.map(|(doc, index)| PageObjects::read(doc, index, grouping).unwrap_or_default()));
+                }),
+            );
+        }
         None
     }
 
@@ -694,6 +720,20 @@ impl Session {
         details.insert(page, Details::Loading);
         drop(details);
         let shared = self.shared.clone();
+        if let Some(word) = &self.shared.word {
+            let snapshot = word.page(page);
+            let targets = word.targets();
+            self.shared.renderer.spawn_background(move || {
+                if let Some(p) = snapshot {
+                    let details = guarded(|| Ok(p.details(&targets))).unwrap_or_default();
+                    shared.details.lock().insert(page, Details::Ready(Arc::new(details)));
+                } else {
+                    shared.details.lock().remove(&page);
+                }
+                shared.wake();
+            });
+            return None;
+        }
         let task: PageTask = Box::new(move |found, id_of| {
             let details = found.map(|(doc, index)| {
                 let links = doc.page_links(index).unwrap_or_default().into_iter().map(|link| PageLink {

@@ -119,7 +119,7 @@ impl EditMode {
             Err(error) => {
                 self.row_note = Some(match error {
                     JoinError::Missing => "Выберите строки заново",
-                    JoinError::DifferentScope => "Строки находятся в разных объектах PDF",
+                    JoinError::DifferentScope => "Строки находятся в разных областях документа",
                     JoinError::DifferentDirection => "Выбирайте строки с одинаковым направлением",
                     JoinError::SameBaseline => "Выбирайте строки друг под другом",
                 });

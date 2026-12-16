@@ -95,7 +95,13 @@ fn write_copies() -> Vec<Copy> {
         let documents = std::env::var_os("USERPROFILE").map(|home| Path::new(&home).join("Documents"));
         let folders = [beside, documents.filter(|d| d.is_dir()), Some(std::env::temp_dir())];
         let file = folders.into_iter().flatten().find_map(|folder| {
-            let extension = if original.as_deref().is_some_and(kokodoc_engine::vsdx::is_vsdx) { "vsdx" } else { "pdf" };
+            let extension = if original.as_deref().is_some_and(kokodoc_engine::docx::is_docx) {
+                "docx"
+            } else if original.as_deref().is_some_and(kokodoc_engine::vsdx::is_vsdx) {
+                "vsdx"
+            } else {
+                "pdf"
+            };
             let file = free_name(&folder, &name, extension);
             document.write_copy(&file, PATIENCE).ok().map(|()| file)
         });

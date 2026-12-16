@@ -22,7 +22,7 @@ pub enum JoinError {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SourceLine {
+pub(crate) struct SourceLine {
     glyph: usize,
     count: usize,
     scope: usize,
@@ -33,6 +33,19 @@ pub(super) struct SourceLine {
 }
 
 impl SourceLine {
+    /// Word stores explicit rows. Match the y-up coordinates used for manual grouping.
+    pub(crate) fn flowing(glyph: usize, scope: usize, line: &super::TextLine, count: usize) -> Self {
+        Self {
+            glyph,
+            scope,
+            count,
+            origin: Point::new(line.origin.x, -line.origin.y),
+            dir: Point::new(1., 0.),
+            width: line.edges.last().copied().unwrap_or_default(),
+            size: line.ascent - line.descent,
+        }
+    }
+
     pub(super) fn of(line: &Line) -> Self {
         Self {
             glyph: line.glyphs[0].glyph,

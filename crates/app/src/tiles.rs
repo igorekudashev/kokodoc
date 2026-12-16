@@ -205,11 +205,13 @@ impl TileCache {
     fn stand_in(&self, page: &PageEntry, spot: Spot) -> Option<&PageEntry> {
         let old = self.complete.get(&(page.id, spot))?;
         let same_size = old.width == page.width && old.height == page.height;
-        // A label preview keeps the document key. Its previous complete layers are
+        // Word and diagram previews keep the page key. Previous complete layers are
         // still needed until the replacement glyphs arrive on the graphics card.
         let changed = old.key != page.key
             || (old.layers.map(|l| l.above) != page.layers.map(|l| l.above)
-                && [old, page].iter().any(|e| matches!(e.layers.map(|l| l.thing), Some(Thing::DiagramLabel(_)))));
+                && [old, page]
+                    .iter()
+                    .any(|e| e.layers.is_some_and(|l| l.original == e.key && !matches!(l.thing, Thing::Diagram(_)))));
         (changed && same_size && self.has_pictures(old)).then_some(old)
     }
 

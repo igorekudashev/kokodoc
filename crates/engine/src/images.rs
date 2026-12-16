@@ -26,7 +26,60 @@ pub enum PictureSource {
     },
 }
 
+type OfficePicture = (Arc<Vec<u8>>, &'static str, [u32; 2]);
+
 impl PictureSource {
+    /// Office packages store image files. Encode clipboard pixels and WebP as PNG.
+    pub(crate) fn office_picture(self, bad: fn() -> Error) -> Result<OfficePicture> {
+        let bytes = match self {
+            PictureSource::File(path) => Arc::new(std::fs::read(path).map_err(|_| bad())?),
+            PictureSource::Data(data) => data,
+            PictureSource::Pixels { width, height, rgba } => {
+                let mut data = Vec::new();
+                {
+                    let mut encoder = png::Encoder::new(&mut data, width, height);
+                    encoder.set_color(png::ColorType::Rgba);
+                    encoder.set_depth(png::BitDepth::Eight);
+                    encoder.write_header().map_err(|_| bad())?.write_image_data(&rgba).map_err(|_| bad())?;
+                }
+                Arc::new(data)
+            }
+        };
+        let bytes = if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes.as_slice())).map_err(|_| bad())?;
+            let (w, h) = decoder.dimensions();
+            let len = decoder.output_buffer_size().filter(|n| *n <= 256 << 20).ok_or_else(bad)?;
+            let mut pixels = vec![0; len];
+            decoder.read_image(&mut pixels).map_err(|_| bad())?;
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, w, h);
+            encoder.set_color(if decoder.has_alpha() { png::ColorType::Rgba } else { png::ColorType::Rgb });
+            encoder.write_header().map_err(|_| bad())?.write_image_data(&pixels).map_err(|_| bad())?;
+            Arc::new(out)
+        } else {
+            bytes
+        };
+        let ext = if bytes.starts_with(b"\x89PNG") {
+            "png"
+        } else if bytes.starts_with(b"\xff\xd8") {
+            "jpg"
+        } else if bytes.starts_with(b"BM") {
+            "bmp"
+        } else if bytes.starts_with(b"GIF") {
+            "gif"
+        } else if bytes.starts_with(b"II*") || bytes.starts_with(b"MM\0*") {
+            "tiff"
+        } else {
+            return Err(bad());
+        };
+        let [w, h] = kokodoc_mupdf::Drawing::new()?.image(&Matrix::IDENTITY, &bytes).map_err(|_| bad())?;
+        if w == 0 || h == 0 {
+            return Err(bad());
+        }
+
+        Ok((bytes, ext, [w, h]))
+    }
+
     /// Adds the picture to a document.
     pub(crate) fn embed<'d>(&self, doc: &'d Document) -> Result<Embedded<'d>> {
         match self {

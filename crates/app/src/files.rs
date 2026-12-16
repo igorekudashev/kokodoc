@@ -30,7 +30,7 @@ pub enum Purpose {
     /// A picture for a page, in place of another one if its number is given.
     Picture {
         tab: u64,
-        diagram: bool,
+        office: bool,
         page: PageId,
         /// Its middle, in points from the upper left corner of the page.
         at: Option<Point>,
@@ -114,12 +114,21 @@ impl Dialogs {
             dialog = dialog.set_file_name(path.file_name().unwrap_or_default().to_string_lossy());
         }
         let diagram = suggestion.is_some_and(kokodoc_engine::vsdx::is_vsdx);
+        let docx = suggestion.is_some_and(kokodoc_engine::docx::is_docx);
+        let extension = if docx {
+            "docx"
+        } else if diagram {
+            "vsdx"
+        } else {
+            "pdf"
+        };
         let pdf: &[&str] = &["pdf"];
         let all: Vec<&str> = pdf.iter().chain(PICTURES).copied().collect();
         let dialog = match &purpose {
             Purpose::Open => dialog
                 .set_title("Открыть документ")
-                .add_filter("PDF и схемы Visio", &["pdf", "vsdx"])
+                .add_filter("Документы PDF, Word и схемы Visio", &["pdf", "docx", "vsdx"])
+                .add_filter("Документы Word", &["docx"])
                 .add_filter("Документы PDF", pdf)
                 .add_filter("Схемы Visio", &["vsdx"]),
             Purpose::Join => {
@@ -130,10 +139,11 @@ impl Dialogs {
                 .add_filter("PDF и картинки", &all)
                 .add_filter("Документы PDF", pdf)
                 .add_filter("Картинки", PICTURES),
-            Purpose::Picture { diagram: true, .. } => {
-                dialog.set_title("Выберите картинку").add_filter("Картинки", &["png", "jpg", "jpeg", "bmp", "gif"])
-            }
+            Purpose::Picture { office: true, .. } => dialog
+                .set_title("Выберите картинку")
+                .add_filter("Картинки", &["png", "jpg", "jpeg", "bmp", "gif", "webp", "tiff", "tif"]),
             Purpose::Picture { .. } => dialog.set_title("Выберите картинку").add_filter("Картинки", PICTURES),
+            Purpose::SaveAs { .. } if docx => dialog.set_title("Сохранить как").add_filter("Документ Word", &["docx"]),
             Purpose::SaveAs { .. } if diagram => dialog.set_title("Сохранить как").add_filter("Схема Visio", &["vsdx"]),
             Purpose::SaveAs { .. } => dialog.set_title("Сохранить как").add_filter("Документ PDF", pdf),
             Purpose::Extract { .. } => {
@@ -145,11 +155,9 @@ impl Dialogs {
         let (results, wake) = (self.results.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let files = match purpose {
-                Purpose::SaveAs { .. } | Purpose::Extract { .. } => dialog
-                    .save_file()
-                    .map(|p| with_extension(p, if diagram { "vsdx" } else { "pdf" }))
-                    .into_iter()
-                    .collect(),
+                Purpose::SaveAs { .. } | Purpose::Extract { .. } => {
+                    dialog.save_file().map(|p| with_extension(p, extension)).into_iter().collect()
+                }
                 Purpose::SaveFile { .. } => dialog.save_file().into_iter().collect(),
                 Purpose::Picture { .. } => dialog.pick_file().into_iter().collect(),
                 _ => dialog.pick_files().unwrap_or_default(),
@@ -236,8 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn written_files_are_called_pdf() {
+    fn save_dialog_keeps_document_extension() {
         assert_eq!(with_extension("отчёт 1.2".into(), "pdf"), Path::new("отчёт 1.2.pdf"));
+        assert_eq!(with_extension("A.DOCX".into(), "docx"), Path::new("A.DOCX"));
+        assert_eq!(with_extension("книга".into(), "docx"), Path::new("книга.docx"));
         assert_eq!(with_extension("A.VSDX".into(), "vsdx"), Path::new("A.VSDX"));
         assert_eq!(with_extension("А".into(), "vsdx"), Path::new("А.vsdx"));
         assert_eq!(with_extension("A.PDF".into(), "pdf"), Path::new("A.PDF"));

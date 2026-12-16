@@ -5,7 +5,7 @@ use super::{
     text::{Fonts, Label},
 };
 use crate::images::PictureSource;
-use kokodoc_mupdf::{Drawing, Error, Matrix, Point, Rect, Result};
+use kokodoc_mupdf::{Error, Matrix, Point, Rect, Result};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,35 +171,7 @@ impl Shape {
 
 fn picture(source: PictureSource) -> Result<(Image, Point)> {
     let bad = || Error::new("unsupported Visio picture");
-    let bytes = match source {
-        PictureSource::File(path) => Arc::new(std::fs::read(path).map_err(|_| bad())?),
-        PictureSource::Data(data) => data,
-        PictureSource::Pixels { width, height, rgba } => {
-            let mut data = Vec::new();
-            {
-                let mut encoder = png::Encoder::new(&mut data, width, height);
-                encoder.set_color(png::ColorType::Rgba);
-                encoder.set_depth(png::BitDepth::Eight);
-                encoder.write_header().map_err(|_| bad())?.write_image_data(&rgba).map_err(|_| bad())?;
-            }
-            Arc::new(data)
-        }
-    };
-    let ext = if bytes.starts_with(b"\x89PNG") {
-        "png"
-    } else if bytes.starts_with(b"\xff\xd8") {
-        "jpg"
-    } else if bytes.starts_with(b"BM") {
-        "bmp"
-    } else if bytes.starts_with(b"GIF") {
-        "gif"
-    } else {
-        return Err(bad());
-    };
-    let [w, h] = Drawing::new()?.image(&Matrix::IDENTITY, &bytes).map_err(|_| bad())?;
-    if w == 0 || h == 0 {
-        return Err(bad());
-    }
+    let (bytes, ext, [w, h]) = source.office_picture(bad)?;
     let scale = (320. / w.max(h) as f32).min(0.75);
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
     Ok((

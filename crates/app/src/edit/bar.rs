@@ -9,6 +9,7 @@ use eframe::egui::{
     vec2,
 };
 use kokodoc_engine::content::Align;
+use kokodoc_engine::docx::{Input, Styling};
 use kokodoc_engine::objects::Grouping;
 use kokodoc_engine::pdf::sysfont::{SystemFonts, system_fonts_if_ready};
 use kokodoc_engine::pdf::{Matrix, Point};
@@ -36,8 +37,12 @@ impl EditMode {
             }
             ui.add(Button::new(theme::icon_text(ui, symbol, name)).selected(on)).on_hover_text(hint).clicked()
         };
-        if tool(ui, icon::TEXT, "Текст", "Добавить текст: щёлкните место на странице", self.adding_text)
-        {
+        let (title, hint) = if self.word.is_some() {
+            ("Надпись", "Разместить отдельную надпись в выбранном месте страницы")
+        } else {
+            ("Текст", "Добавить текст: щёлкните место на странице")
+        };
+        if tool(ui, icon::TEXT, title, hint, self.adding_text) {
             self.finish(session);
             self.picture = None;
             self.adding_text = !self.adding_text;
@@ -49,7 +54,7 @@ impl EditMode {
         theme::divider(ui);
         if self.picture.is_some() {
             self.picture_bar(ui, session, commands);
-        } else if self.typing.is_some() || self.adding_text {
+        } else if self.typing.is_some() || self.adding_text || self.flowing() {
             self.text_bar(ui, session, now, narrow);
         } else {
             ui.label("Править:");
@@ -96,7 +101,13 @@ impl EditMode {
     }
 
     fn text_bar(&mut self, ui: &mut Ui, session: &Session, now: f64, narrow: bool) {
-        let attributes = self.typing.as_ref().map_or_else(|| self.style.clone(), Typing::attributes);
+        let caret = if self.flowing() { session.word_caret() } else { None };
+        let attributes = if let Some(c) = &caret {
+            let a = &c.look;
+            Attributes { family: a.family.clone(), size: a.size, bold: a.bold, italic: a.italic, color: a.color }
+        } else {
+            self.typing.as_ref().map_or_else(|| self.style.clone(), Typing::attributes)
+        };
         let mut change = self.font_menu(ui, &attributes, if narrow { 110.0 } else { 170.0 });
 
         let mut size = attributes.size;
@@ -112,22 +123,44 @@ impl EditMode {
                 change = Some(make(!on));
             }
         }
+        if let Some(c) = &caret
+            && ui
+                .add(Button::new(RichText::new("Ч").underline()).selected(c.underline).min_size(vec2(28., 28.)))
+                .on_hover_text("Подчёркнутый (Ctrl+U)")
+                .clicked()
+        {
+            session.word_input(Input::Format(Styling::ToggleUnderline));
+        }
         if let Some(color) = color_menu(ui, attributes.color, "Цвет текста") {
             change = Some(StyleChange::Color(color));
         }
         if let Some(change) = change {
-            match &mut self.typing {
-                Some(typing) => {
-                    typing.change_style(&change, now);
-                    if typing.is_new() {
-                        change.apply(&mut self.style);
+            if caret.is_some() {
+                let style = match change {
+                    StyleChange::Family(f) => Styling::Family(f),
+                    StyleChange::Size(s) => Styling::Size(s),
+                    StyleChange::Bold(b) => Styling::Bold(b),
+                    StyleChange::Italic(b) => Styling::Italic(b),
+                    StyleChange::Color(c) => Styling::Color(c),
+                };
+                session.word_input(Input::Format(style));
+            } else {
+                match &mut self.typing {
+                    Some(typing) => {
+                        typing.change_style(&change, now);
+                        if typing.is_new() {
+                            change.apply(&mut self.style);
+                        }
                     }
+                    None => change.apply(&mut self.style),
                 }
-                None => change.apply(&mut self.style),
             }
         }
 
-        let Some(typing) = &mut self.typing else { return };
+        let Some(current) = caret.as_ref().map(|c| c.align).or_else(|| self.typing.as_ref().map(|t| t.shape().align))
+        else {
+            return;
+        };
         theme::divider(ui);
         for (align, symbol, hint) in [
             (Align::Left, icon::ALIGN_LEFT, "По левому краю"),
@@ -135,12 +168,22 @@ impl EditMode {
             (Align::Right, icon::ALIGN_RIGHT, "По правому краю"),
             (Align::Justify, icon::ALIGN_JUSTIFY, "По ширине"),
         ] {
-            let enabled = align != Align::Justify || typing.shape().wraps;
-            if theme::icon_button_sized(ui, symbol, hint, enabled, typing.shape().align == align, 30.0).clicked() {
-                typing.align(align, now);
+            let enabled = align != Align::Justify || self.typing.as_ref().is_none_or(|t| t.shape().wraps);
+            if theme::icon_button_sized(ui, symbol, hint, enabled, current == align, 30.0).clicked() {
+                if let Some(typing) = &mut self.typing {
+                    typing.align(align, now);
+                } else {
+                    session.word_input(Input::Format(Styling::Align(align)));
+                }
             }
         }
         theme::divider(ui);
+        let Some(typing) = &mut self.typing else {
+            if ui.button("Готово").on_hover_text("Закончить правку (Esc)").clicked() {
+                self.set_active(false, session);
+            }
+            return;
+        };
         if theme::icon_button_sized(ui, icon::DELETE, "Удалить весь этот текст", true, false, 30.0).clicked()
         {
             typing.clear(now);
@@ -162,7 +205,8 @@ impl EditMode {
         if let Some(note) = note {
             let text = RichText::new(&note).color(ui.visuals().error_fg_color);
             ui.add(Label::new(text).truncate()).on_hover_text(note);
-        } else if !typing.changed
+        } else if self.word.is_none()
+            && !typing.changed
             && let Some(rows) = &self.rows
         {
             let tip = "Ctrl + щелчок добавляет или убирает строку";

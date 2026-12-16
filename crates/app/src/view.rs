@@ -382,6 +382,9 @@ impl PageView {
         if let Some(edit) = &mut edit {
             self.selection = None;
             edit.keyboard(ui, session);
+            if edit.flowing() {
+                edit.word_cursor(ui, &response, self, session, status);
+            }
         }
         if let Some(d) = &mut diagram {
             self.selection = None;
@@ -507,7 +510,7 @@ impl PageView {
     /// The menu of the right button.
     fn menu(&mut self, response: &Response, session: &Session, editing: Editing, actions: &mut Vec<ViewAction>) {
         if response.secondary_clicked() {
-            self.under = Under { editing, diagram: session.is_diagram(), ..Under::default() };
+            self.under = Under { editing, pdf: session.is_pdf(), word: session.is_docx(), ..Under::default() };
             let at = response.interact_pointer_pos().or(response.hover_pos());
             let on_page = at.and_then(|at| Some((at, self.locate(at)?)));
             if let Some((_, (page, p))) = on_page.filter(|(at, (page, _))| self.page_rect(*page).contains(*at)) {
@@ -634,6 +637,23 @@ impl PageView {
         }
     }
 
+    pub(crate) fn scroll_drag(&mut self, ui: &Ui, at: Pos2) {
+        let overshoot = (at.y - self.area.bottom()).max(0.0) - (self.area.top() - at.y).max(0.0);
+        if overshoot != 0.0 {
+            self.y.scroll_by(f64::from(overshoot.clamp(-60.0, 60.0)) * 0.4);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    pub(crate) fn text_start(&self) -> Point {
+        let page = self.current_page();
+        if page >= self.pages.len() {
+            return Point::default();
+        }
+        let p = self.locate_on(page, self.area.left_top());
+        Point::new(p.x.max(0.), p.y.max(0.))
+    }
+
     fn keyboard(&mut self, ui: &Ui) {
         // Keys belong to a focused text field, if there is one.
         if ui.memory(|m| m.focused().is_some()) {
@@ -725,11 +745,7 @@ impl PageView {
                 selection.head = caret;
             }
             // Dragging beyond the edge scrolls.
-            let overshoot = (at.y - self.area.bottom()).max(0.0) - (self.area.top() - at.y).max(0.0);
-            if overshoot != 0.0 {
-                self.y.scroll_by(f64::from(overshoot.clamp(-60.0, 60.0)) * 0.4);
-                ui.ctx().request_repaint();
-            }
+            self.scroll_drag(ui, at);
         }
         if let Some(index) = under.filter(|_| response.double_clicked() || response.triple_clicked()) {
             let range = if response.triple_clicked() {

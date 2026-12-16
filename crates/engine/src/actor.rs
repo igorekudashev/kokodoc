@@ -142,6 +142,7 @@ impl Actor {
             Command::Close
             | Command::Password(_)
             | Command::Lift(_)
+            | Command::Word(_)
             | Command::Diagram(..)
             | Command::PreviewLabel(..) => {}
             Command::List(page) => {

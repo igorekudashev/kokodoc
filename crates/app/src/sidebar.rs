@@ -139,8 +139,8 @@ impl Thumbnails {
         cache: &mut TileCache,
         commands: &mut Vec<UiCommand>,
     ) -> (Vec<TileId>, Option<usize>) {
-        let diagram = view.session.is_diagram();
-        if !diagram {
+        let pdf = view.session.is_pdf();
+        if pdf {
             self.tools(ui, view, commands);
         }
         let area = ui.available_rect_before_wrap();
@@ -183,7 +183,7 @@ impl Thumbnails {
             let missing = self.page(ui, view, cache, page, area, cell, hovered == Some(page));
             wanted.extend(missing);
         }
-        if !diagram {
+        if pdf {
             self.drag(ui, &response, &grid, pages, commands);
         }
         if let Some(at) = view.files_at.filter(|at| area.contains(*at)) {
@@ -191,7 +191,7 @@ impl Thumbnails {
         }
         let label = self.y.is_dragged().then(|| format!("{}", first * columns + 1));
         self.y.bar(ui, response.id.with("bar"), area, height, true, label);
-        if !diagram {
+        if pdf {
             response.context_menu(|ui| self.menu(ui, view, commands));
         }
         (wanted, clicked)

@@ -11,7 +11,8 @@ use crate::theme::{self, icon};
 /// What the pointer was on when the button was pressed.
 #[derive(Clone, Debug, Default)]
 pub struct Under {
-    pub diagram: bool,
+    pub pdf: bool,
+    pub word: bool,
     /// The page and the place on it; nothing between the pages.
     pub place: Option<(PageId, Point)>,
     pub link: Option<PageLink>,
@@ -79,12 +80,17 @@ pub fn show(ui: &mut Ui, under: &Under, marked: bool, page_number: Option<usize>
     if under.text {
         item(ui, icon::EDIT, "Править этот текст", "", true, UiCommand::EditTextAt(page, at));
     }
-    item(ui, icon::TEXT, "Добавить текст здесь", "", true, UiCommand::AddTextAt(page, at));
+    let add = if under.word {
+        "Добавить надпись здесь"
+    } else {
+        "Добавить текст здесь"
+    };
+    item(ui, icon::TEXT, add, "", true, UiCommand::AddTextAt(page, at));
     item(ui, icon::PICTURE, "Добавить картинку здесь…", "", true, UiCommand::AddPictureAt(page, at));
     item(ui, icon::PASTE, "Вставить из буфера здесь", "", true, UiCommand::Paste(Some((page, at))));
     ui.separator();
     ui.label(RichText::new(format!("Страница {number}")).color(theme::weak(ui)));
-    if under.diagram {
+    if !under.pdf {
         return chosen;
     }
     let whole = |command: UiCommand| UiCommand::OnPage(page, Box::new(command));

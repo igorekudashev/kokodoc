@@ -414,6 +414,12 @@ fn worker(queue: &Queue) {
                 queue.changed.notify_all();
             }
             Work::Interpret(shared, page) => {
+                if let Some(word) = &shared.word {
+                    shared.renderer().finish_list(shared.id, page, guarded(|| word.list(page)));
+                    (queue.wake)(&shared);
+                    state = queue.state.lock();
+                    continue;
+                }
                 let list = shared.page_source(page).and_then(|source| {
                     let flags = LIST_ANNOTS | LIST_WIDGETS;
                     shared.readers.with(source.file, |doc| doc.page_list(source.index as usize, flags, None))

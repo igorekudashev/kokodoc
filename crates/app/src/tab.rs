@@ -55,11 +55,13 @@ pub struct Tab {
     seen: Arc<PageTable>,
     /// Pages have changed since the last search.
     search_again: bool,
+    search_after: Option<std::time::Instant>,
 }
 
 impl Tab {
     pub fn new(session: Session, panel: Option<Panel>) -> Self {
         let diagram = session.is_diagram();
+        let pdf = session.is_pdf();
         Self {
             diagram: diagram.then(Box::default),
             view: PageView::for_document(diagram),
@@ -68,7 +70,7 @@ impl Tab {
             contents: Contents::default(),
             finder: Finder::default(),
             edit: EditMode::default(),
-            panel: if diagram && panel == Some(Panel::Files) { Some(Panel::Pages) } else { panel },
+            panel: if !pdf && panel == Some(Panel::Files) { Some(Panel::Pages) } else { panel },
             password: String::new(),
             page_field: None,
             pages_active: false,
@@ -78,6 +80,7 @@ impl Tab {
             suggested_name: "Новый документ".into(),
             seen: Arc::default(),
             search_again: false,
+            search_after: None,
         }
     }
 
@@ -122,16 +125,27 @@ impl Tab {
     pub fn suggestion(&self, status: &Status, suffix: &str) -> PathBuf {
         let path = status.path.clone().unwrap_or_else(|| PathBuf::from(&self.suggested_name));
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let ext = if self.diagram.is_some() { "vsdx" } else { "pdf" };
+        let ext = if self.session.is_docx() {
+            "docx"
+        } else if self.diagram.is_some() {
+            "vsdx"
+        } else {
+            "pdf"
+        };
         path.with_file_name(format!("{stem}{suffix}.{ext}"))
     }
 
     /// Adapts selection, search and scroll position when the list of pages has changed.
-    pub fn follow_changes(&mut self, status: &Status) {
+    pub fn follow_changes(&mut self, status: &Status, ctx: &egui::Context) {
         // Not after every letter that is typed.
         if self.search_again && !self.edit.is_typing() {
-            self.search_again = false;
-            self.repeat_search();
+            if let Some(wait) = self.search_after.and_then(|t| t.checked_duration_since(std::time::Instant::now())) {
+                ctx.request_repaint_after(wait);
+            } else {
+                self.search_again = false;
+                self.search_after = None;
+                self.repeat_search();
+            }
         }
         if Arc::ptr_eq(&self.seen, &status.pages) {
             return;
@@ -155,6 +169,11 @@ impl Tab {
         };
         self.finder.current = self.finder.current.and_then(moved);
         self.search_again = true;
+        if self.edit.flowing() && self.finder.search.is_some() {
+            let delay = std::time::Duration::from_millis(220);
+            self.search_after = Some(std::time::Instant::now() + delay);
+            ctx.request_repaint_after(delay);
+        }
     }
 
     /// Searches the changed document for the same text, without jumping anywhere.
@@ -220,6 +239,8 @@ impl Tab {
     }
 
     fn start_search(&mut self) {
+        self.search_again = false;
+        self.search_after = None;
         let finder = &mut self.finder;
         if let Some(old) = finder.search.take() {
             old.stop();

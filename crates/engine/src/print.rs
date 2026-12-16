@@ -16,7 +16,7 @@ use crate::pages::PageId;
 use crate::printer::{Patch, PrinterSetup, Printing, Sheet};
 use crate::render::PageWeight;
 use crate::safety::guarded;
-use crate::session::{Action, Notice};
+use crate::session::{Action, Notice, Shared};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scaling {
@@ -254,6 +254,33 @@ pub(crate) fn print_lists(
         progress.done.fetch_add(1, Ordering::Relaxed);
     }
     printing.finish()
+}
+
+/// Print immutable page snapshots on a separate thread for both Office formats.
+pub(crate) fn print_snapshot(
+    shared: &Arc<Shared>,
+    table: &crate::pages::PageTable,
+    path: &std::path::Path,
+    job: PrintJob,
+    list: impl Fn(usize) -> Result<(DisplayList, [f32; 2])> + Send + 'static,
+) {
+    let wanted: std::collections::HashSet<_> = job.pages.iter().copied().collect();
+    let pages: Vec<_> =
+        table.entries.iter().enumerate().filter_map(|(i, e)| wanted.contains(&e.id).then_some(i)).collect();
+    let progress = Arc::new(PrintProgress::default());
+    progress.total.store(pages.len(), Ordering::Relaxed);
+    let title = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let shared = shared.clone();
+    shared.update(|s| s.printing = Some(progress.clone()));
+    std::thread::spawn(move || {
+        let result = guarded(|| print_lists(&pages, &title, job, &progress, list));
+        shared.update(|s| s.printing = None);
+        match result {
+            Ok(()) => shared.notify(Notice::Printed(pages.len())),
+            Err(e) if e.message == CANCELLED || e.message.ends_with(DECLINED) => {}
+            Err(e) => shared.notify(Notice::Failed(Action::Print, e.message)),
+        }
+    });
 }
 
 /// Error number of Windows for a dialog that was closed without an answer, such as the one of "Microsoft Print

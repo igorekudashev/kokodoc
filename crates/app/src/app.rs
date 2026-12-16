@@ -9,6 +9,7 @@ use eframe::egui::{
     RichText, TextEdit, Ui, ViewportId, vec2,
 };
 use kokodoc_engine::attachments::FileChoice;
+use kokodoc_engine::docx::{Input as WordInput, Pick, is_docx};
 use kokodoc_engine::images::PictureSource;
 use kokodoc_engine::pages::{PageId, PageKey};
 use kokodoc_engine::pdf::Point;
@@ -258,6 +259,7 @@ impl App {
                 let searching = t.finder.search.as_ref().is_some_and(|s| !s.is_finished());
                 !searching
                     && !t.session.diagram_pending()
+                    && !t.session.docx_pending()
                     && status.phase != Phase::Opening
                     && status.busy.is_none()
                     && status.printing.is_none()
@@ -603,6 +605,16 @@ impl Desktop {
         match command {
             UiCommand::Open | UiCommand::Join | UiCommand::NewTab | UiCommand::CloseTab => {}
             UiCommand::Find => self.window.focus_search = true,
+            UiCommand::Copy | UiCommand::Cut if tab.edit.flowing() => {
+                let clipboard = self.window.clipboard.clone();
+                tab.session.word_input(WordInput::Copy {
+                    cut: command == UiCommand::Cut,
+                    done: Box::new(move |text| {
+                        *clipboard.lock() = Some(text);
+                    }),
+                });
+            }
+            UiCommand::SelectAll if tab.edit.flowing() => tab.session.word_input(WordInput::SelectAll),
             UiCommand::Copy | UiCommand::Cut if tab.edit.is_typing() => {
                 if let Some(text) = tab.edit.take_marked(command == UiCommand::Cut, now(ctx)) {
                     ctx.copy_text(text);
@@ -637,7 +649,12 @@ impl Desktop {
                 if let Some(diagram) = &mut tab.diagram {
                     diagram.reset(&tab.session);
                 }
-                tab.edit.set_active(!tab.edit.active, &tab.session)
+                tab.edit.set_active(!tab.edit.active, &tab.session);
+                if tab.edit.flowing()
+                    && let Some(entry) = pages.entries.get(tab.view.current_page())
+                {
+                    tab.session.word_input(WordInput::Point(entry.id, tab.view.text_start(), Pick::Place));
+                }
             }
             UiCommand::EditTextAt(page, at) if tab.diagram.is_some() => {
                 tab.edit.active = true;
@@ -649,7 +666,13 @@ impl Desktop {
             }
             UiCommand::EditTextAt(page, at) => {
                 tab.edit.set_active(true, &tab.session);
-                tab.edit.edit_text_at(page, at);
+                if tab.session.is_docx()
+                    && pages.index_of_id(page).is_some_and(|i| !tab.session.word_has_objects(pages.entries[i].key))
+                {
+                    tab.session.word_input(WordInput::Point(page, at, Pick::Place));
+                } else {
+                    tab.edit.edit_text_at(page, at);
+                }
             }
             UiCommand::AddTextAt(page, at) => {
                 tab.edit.set_active(true, &tab.session);
@@ -657,7 +680,7 @@ impl Desktop {
             }
             UiCommand::AddPictureAt(page, at) => {
                 self.window.dialogs.ask(
-                    Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at: Some(at), replace: None },
+                    Purpose::Picture { tab: id, office: !tab.session.is_pdf(), page, at: Some(at), replace: None },
                     None,
                 );
             }
@@ -670,7 +693,7 @@ impl Desktop {
                 let (page, at) = tab.middle(&status);
                 self.window
                     .dialogs
-                    .ask(Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at, replace: None }, None);
+                    .ask(Purpose::Picture { tab: id, office: !tab.session.is_pdf(), page, at, replace: None }, None);
             }
             UiCommand::ReplacePicture => {
                 let picture = tab
@@ -681,7 +704,7 @@ impl Desktop {
                 if let Some((page, key, index)) = picture {
                     let replace = Some((key, index));
                     self.window.dialogs.ask(
-                        Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at: None, replace },
+                        Purpose::Picture { tab: id, office: !tab.session.is_pdf(), page, at: None, replace },
                         None,
                     );
                 }
@@ -777,15 +800,28 @@ impl Desktop {
             return;
         }
         let pages_active = tab.pages_active && tab.panel == Some(Panel::Pages);
+        if tab.edit.flowing() {
+            // egui schedules Tab/arrow focus traversal before we see the key.
+            // Leave it for the document cursor until a field or popup takes focus.
+            if !egui::Popup::is_any_open(ctx) {
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
+            let cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
+            if cut || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
+                return self.perform(ctx, if cut { UiCommand::Cut } else { UiCommand::Copy });
+            }
+            // Text and navigation are consumed in order by the Word cursor.
+            if !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PasteImage(_)))) {
+                return;
+            }
+        }
         if pressed(&SELECT_ALL) {
             if pages_active {
                 self.perform(ctx, UiCommand::SelectAllPages);
             } else {
                 tab.view.select_all();
             }
-        } else if pages_active
-            && tab.diagram.is_none()
-            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        } else if pages_active && tab.session.is_pdf() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
         {
             self.perform(ctx, UiCommand::DeletePages);
         }
@@ -823,6 +859,12 @@ impl Desktop {
                 if tab.diagram.is_some() {
                     return tab.session.change_diagram(page, Change::Add { kind: Kind::Text, at, text: text.clone() });
                 }
+                if tab.session.is_docx() {
+                    if asked.is_some() {
+                        tab.session.word_input(WordInput::Point(page, at, Pick::Place));
+                    }
+                    return tab.session.word_input(WordInput::Paste(text.clone()));
+                }
                 tab.edit.add_text_at(page, at);
                 return tab.edit.insert(text, now(ctx));
             }
@@ -858,11 +900,9 @@ impl Desktop {
             return;
         }
         let at = files::drag_position(ctx).unwrap_or(Pos2::ZERO);
-        if let Some(tab) = self
-            .window
-            .document()
-            .filter(|t| t.panel == Some(Panel::Pages) && t.diagram.is_none() && !files.iter().any(|f| is_vsdx(f)))
-        {
+        if let Some(tab) = self.window.document().filter(|t| {
+            t.panel == Some(Panel::Pages) && t.session.is_pdf() && !files.iter().any(|f| is_vsdx(f) || is_docx(f))
+        }) {
             let status = tab.session.status();
             let ready = status.phase == Phase::Ready && status.busy.is_none();
             let position = tab.thumbnails.drop_position(self.window.pages_area, at, status.pages.len());
@@ -914,7 +954,7 @@ impl Desktop {
         let mut damaged = false;
         for tab in self.window.documents_mut() {
             let status = tab.session.status();
-            tab.follow_changes(&status);
+            tab.follow_changes(&status, &ctx);
             if status.info.was_repaired && status.phase == Phase::Ready {
                 damaged |= !std::mem::replace(&mut tab.warned, true);
             }
@@ -1043,7 +1083,7 @@ impl Desktop {
                             (Panel::Search, icon::SEARCH, "Результаты поиска"),
                             (Panel::Files, icon::CLIP, "Прикреплённые файлы"),
                         ] {
-                            if which == Panel::Files && tab.diagram.is_some() {
+                            if which == Panel::Files && !tab.session.is_pdf() {
                                 continue;
                             }
                             if theme::icon_button(ui, symbol, hint, true, panel == which).clicked() {
@@ -1061,7 +1101,7 @@ impl Desktop {
                                 current: tab.view.current_page(),
                                 visible: tab.view.visible_pages(),
                                 active: tab.pages_active,
-                                files_at: files_at.filter(|_| tab.diagram.is_none()),
+                                files_at: files_at.filter(|_| tab.session.is_pdf()),
                             };
                             let area = ui.available_rect_before_wrap();
                             let pressed = ui.input(|i| i.pointer.any_pressed());
@@ -1070,18 +1110,28 @@ impl Desktop {
                             }
                             let (thumbs, clicked) = tab.thumbnails.show(ui, &view, &mut self.cache, &mut commands);
                             // Without the row of buttons above the pages.
-                            if tab.diagram.is_none() {
+                            if tab.session.is_pdf() {
                                 self.window.pages_area =
                                     Rect::from_min_max(egui::pos2(area.left(), area.top() + 34.0), area.max);
                             }
                             if let Some(page) = clicked {
                                 tab.view.go_to(page, 0.0);
+                                if tab.edit.flowing()
+                                    && let Some(entry) = status.pages.entries.get(page)
+                                {
+                                    tab.session.word_input(WordInput::Point(entry.id, Point::default(), Pick::Place));
+                                }
                             }
                             return thumbs;
                         }
                         Panel::Contents => {
                             if let Some((page, y)) = tab.contents.show(ui, &status) {
                                 tab.view.go_to(page, y);
+                                if tab.edit.flowing()
+                                    && let Some(entry) = status.pages.entries.get(page)
+                                {
+                                    tab.session.word_input(WordInput::Point(entry.id, Point::new(0., y), Pick::Place));
+                                }
                             }
                         }
                         Panel::Files => sidebar::attached_files(ui, &status, &mut commands),
@@ -1192,7 +1242,7 @@ impl Desktop {
                 tab.zoom_controls(ui, show_zoom);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    more_menu(ui, status, commands, tab.diagram.is_some());
+                    more_menu(ui, status, commands, &tab.session);
                     tab.search_field(ui, focus_search, width > 720.0);
                 });
             });
@@ -1260,7 +1310,9 @@ impl Desktop {
                         ui.add_space(6.0);
                     }
                     ui.label(theme::heading("kokodoc"));
-                    ui.label(RichText::new("Просмотр и правка PDF и схем Visio").color(theme::weak(ui)));
+                    ui.label(
+                        RichText::new("Просмотр и правка PDF, документов Word и схем Visio").color(theme::weak(ui)),
+                    );
                     ui.add_space(if compact { 4.0 } else { 16.0 });
                     for (symbol, text, what) in [
                         (icon::OPEN, "Открыть файл", UiCommand::Open),
@@ -1272,7 +1324,9 @@ impl Desktop {
                         }
                     }
                     ui.add_space(4.0);
-                    ui.label(RichText::new("или перетащите PDF или VSDX в это окно").small().color(theme::weak(ui)));
+                    ui.label(
+                        RichText::new("или перетащите PDF, DOCX или VSDX в это окно").small().color(theme::weak(ui)),
+                    );
                     ui.add_space(if compact { 6.0 } else { 24.0 });
                     let recent = self.settings.recent.clone();
                     if recent.is_empty() {
@@ -1396,7 +1450,7 @@ impl Desktop {
 }
 
 /// Rarely needed commands.
-fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>, diagram: bool) {
+fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>, session: &kokodoc_engine::session::Session) {
     let free = status.busy.is_none();
     let button = egui::Button::new(RichText::new(icon::MORE).font(theme::icon_font(16.0))).min_size(vec2(32.0, 32.0));
     let (response, _) =
@@ -1410,8 +1464,13 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>, diagra
             };
             item(ui, icon::SAVE_AS, "Сохранить как…", "Ctrl+Shift+S", UiCommand::SaveAs);
             item(ui, icon::PRINT, "Печать…", "Ctrl+P", UiCommand::Print);
-            if diagram {
-                item(ui, icon::EDIT, "Править схему", "Ctrl+E", UiCommand::Edit);
+            if !session.is_pdf() {
+                let label = if session.is_diagram() {
+                    "Править схему"
+                } else {
+                    "Править текст и картинки"
+                };
+                item(ui, icon::EDIT, label, "Ctrl+E", UiCommand::Edit);
                 item(ui, icon::PICTURE, "Добавить картинку…", "", UiCommand::AddPicture);
                 return;
             }

@@ -361,6 +361,23 @@ impl Search {
             return;
         }
         let chunk: Vec<usize> = (from..(from + CHUNK).min(total)).map(|i| (self.start + i) % total).collect();
+        if let Some(word) = &shared.word {
+            for &page in &chunk {
+                let key = self.pages.entries[page].key;
+                let cached = shared.text_index.lock().get(key);
+                if let Some(text) = cached {
+                    self.examine(page, &text);
+                } else if let Some(p) = word.page(key) {
+                    let text = p.plain();
+                    self.examine(page, &text);
+                    shared.text_index.lock().insert(key, text.into());
+                }
+            }
+            self.finish_pages(&shared, chunk.into_iter());
+            let renderer = shared.renderer().clone();
+            renderer.spawn_background(move || self.work(shared));
+            return;
+        }
         let mut unread = Vec::new();
         let mut finished = Vec::new();
         for &page in chunk.iter().filter(|page| !self.changed.contains(page)) {
@@ -411,7 +428,7 @@ impl Session {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.source.is_none() && !is_known(e.key))
+            .filter(|(_, e)| shared.word.is_none() && e.source.is_none() && !is_known(e.key))
             .map(|(i, _)| i)
             .collect();
         let search = Arc::new(Search {
@@ -446,7 +463,8 @@ impl Session {
             return search;
         }
         search.clone().read_changed(shared, changed);
-        for _ in 0..shared.reading_threads() {
+        let threads = if self.is_docx() { shared.renderer().background_threads() } else { shared.reading_threads() };
+        for _ in 0..threads {
             let (search, shared) = (search.clone(), shared.clone());
             self.shared().renderer().spawn_background(move || search.work(shared));
         }

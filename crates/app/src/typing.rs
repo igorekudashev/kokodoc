@@ -147,7 +147,7 @@ impl Typing {
         Point::new(start.x + self.lines_offset.x, start.y + self.lines_offset.y)
     }
 
-    /// The next version for a PDF document, if there is one.
+    /// The next version for a PDF or DOCX document, if there is one.
     pub fn take_request(&mut self) -> Option<(TextEdit, u64)> {
         let version = self.next_version()?;
         let edit =

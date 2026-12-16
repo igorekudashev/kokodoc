@@ -104,11 +104,18 @@ pub fn explain(reason: &str) -> String {
         return text.to_owned();
     }
     let known = [
+        ("invalid Word document", "Не удалось прочитать DOCX. Проверьте формат и целостность документа."),
+        ("invalid Word edit", "Не удалось применить правку в DOCX."),
+        ("Word part too large", "Объём распакованных данных DOCX слишком велик."),
+        ("expected a .docx file", "Выберите файл с расширением .docx."),
+        ("unsupported Word picture", "Выберите картинку PNG, JPEG, BMP, GIF, TIFF или WebP."),
+        ("unsupported Word operation", "Для документа Word это действие недоступно."),
+        ("cannot write Word archive", "Не удалось записать файл DOCX."),
         ("invalid Visio diagram", "Не удалось прочитать схему VSDX. Проверьте формат и целостность файла."),
         ("invalid Visio shape edit", "Не удалось изменить фигуру."),
         ("Visio part too large", "Объём распакованных данных VSDX слишком велик."),
         ("expected a .vsdx file", "Выберите файл с расширением .vsdx."),
-        ("unsupported Visio picture", "Для схемы выберите картинку PNG, JPEG, BMP или GIF."),
+        ("unsupported Visio picture", "Для схемы выберите картинку PNG, JPEG, BMP, GIF, TIFF или WebP."),
         ("unsupported Visio operation", "Для схемы это действие недоступно."),
         ("cannot write Visio archive", "Не удалось записать файл VSDX."),
         ("internal error", "Внутренняя ошибка программы. Повторите действие; если не поможет, сохраните документ."),

@@ -83,6 +83,7 @@ fn foreign(s: &Shape) -> String {
         "jpg" => "JPEG",
         "gif" => "GIF",
         "bmp" => "BMP",
+        "tiff" => "TIFF",
         _ => "PNG",
     };
     format!(

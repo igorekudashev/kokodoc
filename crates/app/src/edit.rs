@@ -6,6 +6,7 @@
 
 pub(crate) mod bar;
 mod rows;
+mod word;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,6 +94,7 @@ struct TextClick {
 #[derive(Default)]
 pub struct EditMode {
     pub active: bool,
+    word: Option<Box<word::WordEditor>>,
     grouping: Grouping,
     /// The next click on a page begins a new text.
     pub adding_text: bool,
@@ -171,6 +173,9 @@ impl EditMode {
     pub fn set_active(&mut self, active: bool, session: &Session) {
         self.finish(session);
         self.active = active;
+        if session.is_docx() {
+            self.word = active.then(|| Box::new(word::WordEditor::new(session)));
+        }
         self.adding_text = false;
         self.picture = None;
         self.awaited = None;
@@ -186,6 +191,9 @@ impl EditMode {
 
     /// Ends typing and keeps the text.
     pub fn finish(&mut self, session: &Session) {
+        if let Some(word) = &mut self.word {
+            word.drag = None;
+        }
         self.gesture = None;
         self.wanted.clear();
         self.rows = None;
@@ -349,6 +357,8 @@ impl EditMode {
             self.picture_keys(ui, session);
         } else if self.adding_text && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.adding_text = false;
+        } else if self.flowing() {
+            self.word_keyboard(ui, session);
         }
     }
 
@@ -431,6 +441,7 @@ impl EditMode {
             if Some(entry.id) != busy_page
                 && !self.awaited.as_ref().is_some_and(|a| a.pending(entry.id, status.revision))
                 && entry.layers.is_none()
+                && (self.word.is_none() || session.word_has_objects(entry.key))
                 && let Some(found) = session.page_objects(entry.key, self.grouping)
             {
                 objects.push((page, entry.id, entry.key, found));
@@ -453,8 +464,12 @@ impl EditMode {
             for click in std::mem::take(&mut self.wanted) {
                 if click.row {
                     self.point_row(&place, session, &objects, (*number, page, click.at), true);
-                } else if let Some((_, Hit::Text(index))) = hit(&objects, *number, click.at, view.zoom()) {
+                } else if let Some((_, Hit::Text(index))) = hit(&objects, *number, click.at, view.zoom())
+                    && (self.word.is_none() || session.word_is_frame(status.pages.entries[*number].key, index))
+                {
                     self.begin_text(&objects, *number, index, click.at);
+                } else if self.word.is_some() {
+                    self.word_press(session, status, *number, click.at, false);
                 }
             }
             // On big pages the press on the grip can arrive before the text model is ready.
@@ -483,7 +498,7 @@ impl EditMode {
             let min = view.locate_on(*page, clip.min);
             let max = view.locate_on(*page, clip.max);
             let visible = kokodoc_engine::pdf::Rect::new(min.x, min.y, max.x, max.y).expand(3.0);
-            for (i, text) in found.texts.iter().enumerate() {
+            for (i, text) in found.texts.iter().enumerate().filter(|_| self.word.is_none()) {
                 let bounds = text.quad.bounds();
                 if bounds.intersect(&visible).is_empty()
                     || found.pictures.iter().any(|c| c.visible.intersect(&bounds) == bounds && covers(c, text))
@@ -500,10 +515,16 @@ impl EditMode {
                     continue;
                 }
                 let is_target = target == Some((*page, Hit::Picture(i)));
+                if self.word.is_some() && !is_target {
+                    continue;
+                }
                 outline(painter, place.quad(*page, &quad), if is_target { strong } else { faint });
             }
         }
 
+        if self.flowing() {
+            self.show_word(&place, painter, session, status);
+        }
         self.show_typing(&place, painter, status);
         self.show_picture(&place, painter, status);
         self.pointer(response, &place, session, status, &objects, at, target.map(|(_, hit)| hit));
@@ -542,6 +563,13 @@ impl EditMode {
             let matrix = found.pictures[index].matrix;
             self.picture = Some(ChosenPicture { page: *id, key: *key, index, matrix });
             self.under = Editing::Picture;
+        } else if self.word.is_some() {
+            self.picture = None;
+            let marked = session.word_caret().is_some_and(|c| c.marked);
+            if !marked {
+                self.word_press(session, status, page, p, false);
+            }
+            self.under = Editing::Typing { marked };
         }
     }
 
@@ -755,13 +783,13 @@ impl EditMode {
             let id = status.pages.entries[page].id;
             if self.awaited.as_ref().is_some_and(|a| a.page == id) && self.typing.is_none() && !self.adding_text {
                 // Starting a draft against the old page key would silently discard the next text edit.
-                self.queue_click(id, p, rows::ctrl(ui));
+                self.queue_click(id, p, self.word.is_none() && rows::ctrl(ui));
                 return;
             }
             self.wanted.clear();
         }
         if response.contains_pointer() && self.gesture.is_none() {
-            if !self.adding_text && rows::ctrl(ui) {
+            if self.word.is_none() && !self.adding_text && rows::ctrl(ui) {
                 let id = status.pages.entries[page].id;
                 self.point_row(place, session, objects, (page, id, p), pressed);
                 return;
@@ -780,6 +808,7 @@ impl EditMode {
                 match target {
                     Some(Hit::Text(_)) => CursorIcon::Text,
                     Some(Hit::Picture(_)) => CursorIcon::PointingHand,
+                    None if self.word.is_some() => CursorIcon::Text,
                     None => CursorIcon::Default,
                 }
             };
@@ -795,6 +824,11 @@ impl EditMode {
         }
         if self.gesture.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.release(session);
+        }
+        if self.flowing() && (response.double_clicked() || response.triple_clicked()) {
+            use kokodoc_engine::docx::{Input, Pick};
+            let pick = if response.triple_clicked() { Pick::Paragraph } else { Pick::Word };
+            session.word_input(Input::Point(status.pages.entries[page].id, p, pick));
         }
         if let Some(typing) = self.typing.as_mut().filter(|_| on_text_page) {
             let index = typing.index_at(p);
@@ -844,6 +878,18 @@ impl EditMode {
         self.picture = None;
         if self.adding_text {
             return self.add_text_at(id, p);
+        }
+        if self.word.is_some() && !matches!(target, Some(Hit::Picture(_))) {
+            if let Some(Hit::Text(index)) = target
+                && session.word_is_frame(status.pages.entries[page].key, index)
+            {
+                self.begin_text(objects, page, index, p);
+                self.gesture = Some(Gesture::Select);
+            } else {
+                self.word_press(session, status, page, p, ui.input(|i| i.modifiers.shift));
+                self.word.as_mut().unwrap().drag = Some((id, p));
+            }
+            return;
         }
         let Some((_, _, key, found)) = objects.iter().find(|(number, ..)| *number == page) else { return };
         match target {

@@ -1,6 +1,6 @@
 [package]
 name = "kokodoc"
-description = "Portable PDF and VSDX editor for Windows"
+description = "Portable PDF, DOCX and VSDX editor for Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

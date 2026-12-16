@@ -75,7 +75,7 @@ impl Session {
         let shared = self.shared();
         let pages = shared.status().pages;
         let range = range.start.min(pages.len())..range.end.min(pages.len());
-        if range.is_empty() || self.is_diagram() {
+        if range.is_empty() || !self.is_pdf() {
             return done();
         }
         let batch = Arc::new(Batch {
@@ -102,8 +102,33 @@ impl Session {
         last: (usize, usize),
         done: impl FnOnce(String) + Send + 'static,
     ) {
-        let count = self.status().pages.len();
-        let range = first.0..(last.0 + 1).min(count);
+        let table = self.status().pages;
+        let range = first.0..last.0.saturating_add(1).min(table.len());
+        if let Some(word) = &self.shared().word {
+            let snapshots = word.snapshot();
+            std::thread::spawn(move || {
+                let mut out = String::new();
+                for page in range {
+                    let Some(p) = snapshots.get(&table.entries[page].key) else { continue };
+                    let start = if page == first.0 { first.1 } else { 0 };
+                    let end = if page == last.0 { last.1 } else { usize::MAX };
+                    let mut pos = 0;
+                    for line in p.plain().lines() {
+                        let count = line.chars().count();
+                        let a = start.saturating_sub(pos);
+                        let b = end.saturating_sub(pos).min(count);
+                        if a < b {
+                            out.extend(line.chars().skip(a).take(b - a));
+                            out.push_str("\r\n");
+                        }
+                        pos += count;
+                    }
+                }
+                out.truncate(out.trim_end_matches("\r\n").len());
+                done(out);
+            });
+            return;
+        }
         if self.is_diagram() {
             let status = self.status();
             let pages = range

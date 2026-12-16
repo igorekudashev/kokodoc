@@ -2,7 +2,7 @@
 //! left corner of the page, y down.
 
 mod manual;
-use manual::SourceLine;
+pub(crate) use manual::SourceLine;
 pub use manual::{JoinError, LineId};
 
 use std::ops::Range;
@@ -127,7 +127,7 @@ pub struct Text {
     pub lines: Vec<TextLine>,
     pub shape: Shape,
     /// The immutable original rows, independent of automatic paragraph grouping.
-    source: Vec<SourceLine>,
+    pub(crate) source: Vec<SourceLine>,
     /// See [`Picture::order`].
     pub order: usize,
 }

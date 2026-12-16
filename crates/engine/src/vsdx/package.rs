@@ -1,16 +1,14 @@
 //! Open Packaging Conventions. Never extract an entry to a path supplied by a document.
 use super::{Scene, read, text::Fonts, write};
-use crate::{edits::io_message, save::TempFile};
+pub(super) use crate::opc::rels_path;
+use crate::{
+    edits::io_message,
+    opc::{self, target},
+};
 use kokodoc_mupdf::{Error, Result, SaveProgress};
 use roxmltree::{Document, Node};
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-    sync::{Arc, atomic::Ordering},
-};
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+use std::{collections::HashMap, fs::File, io::Read, path::Path, sync::Arc};
+use zip::ZipArchive;
 
 pub(super) fn invalid() -> Error {
     Error::new("invalid Visio diagram")
@@ -26,24 +24,6 @@ pub(super) fn id(n: Node<'_, '_>) -> Option<u32> {
 }
 pub(super) fn rel<'a>(n: Node<'a, 'a>) -> Option<&'a str> {
     child(n, "Rel")?.attributes().find(|a| a.name() == "id").map(|a| a.value())
-}
-pub(super) fn rels_path(path: &str) -> String {
-    let (parent, file) = path.rsplit_once('/').unwrap_or(("", path));
-    if parent.is_empty() { format!("_rels/{file}.rels") } else { format!("{parent}/_rels/{file}.rels") }
-}
-fn target(base: &str, link: &str) -> Option<String> {
-    let mut parts: Vec<&str> = if link.starts_with('/') { vec![] } else { base.split('/').collect() };
-    parts.pop();
-    for p in link.split('/') {
-        match p {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            _ => parts.push(p),
-        }
-    }
-    Some(parts.join("/"))
 }
 type Rels = HashMap<String, String>;
 pub(super) struct Sheet {
@@ -170,37 +150,8 @@ impl Package {
             return Err(Error::new("expected a .vsdx file"));
         }
         self.remaining = 512 << 20;
-        let mut changes = write::changes(self, scenes)?;
-        let temp = TempFile::near(path);
-        let io = |e: std::io::Error| Error::new(io_message("cannot write file", &e));
-        let zip_error = |e: zip::result::ZipError| Error::new(format!("cannot write Visio archive: {e}"));
-        let mut output = ZipWriter::new(File::create_new(temp.path()).map_err(io)?);
-        let options = SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .compression_level(Some(1));
-        let cancelled = || {
-            if progress.cancel.load(Ordering::Relaxed) != 0 { Err(Error::new("saving was cancelled")) } else { Ok(()) }
-        };
-        for i in 0..self.archive.len() {
-            cancelled()?;
-            let entry = self.archive.by_index_raw(i).map_err(zip_error)?;
-            if !changes.contains_key(entry.name()) {
-                progress.written.fetch_add(entry.compressed_size() as i64, Ordering::Relaxed);
-                output.raw_copy_file(entry).map_err(zip_error)?;
-            }
-        }
-        for (name, data) in changes.drain() {
-            output.start_file(name, options).map_err(zip_error)?;
-            for piece in data.chunks(256 << 10) {
-                cancelled()?;
-                output.write_all(piece).map_err(io)?;
-            }
-        }
-        let file = output.finish().map_err(zip_error)?;
-        file.sync_all().map_err(io)?;
-        drop(file);
-        cancelled()?;
-        temp.replace(path)
+        let changes = write::changes(self, scenes)?;
+        opc::save(&mut self.archive, path, changes, progress, "Visio")
     }
 }
 pub fn is_vsdx(path: &Path) -> bool {
