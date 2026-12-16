@@ -8,7 +8,9 @@ use std::sync::Arc;
 use common::{Opened, build, save, temp};
 use kokodoc_engine::content::Align;
 use kokodoc_engine::images::PictureSource;
-use kokodoc_engine::objects::{Draft, EditChar, Grouping, PageObjects, Shape, Text, TextEdit, TextTarget};
+use kokodoc_engine::objects::{
+    Draft, EditChar, Grouping, JoinError, LineId, PageObjects, Shape, Text, TextEdit, TextTarget,
+};
 use kokodoc_engine::pages::{Layers, PageKey, Thing};
 use kokodoc_engine::pdf::sysfont::system_fonts;
 use kokodoc_engine::pdf::{Document, Matrix, Point};
@@ -175,6 +177,111 @@ fn a_paragraph_wraps_again_when_words_are_added() {
     let saved = Document::open(&path).unwrap();
     let on_disk: String = saved.page_text(0, None).unwrap().chars.iter().map(|c| c.c).collect();
     assert!(on_disk.contains("small quiet village"), "{on_disk}");
+}
+
+/// Manual selection can take just a few rows of an automatically detected paragraph.
+#[test]
+fn picking_rows_in_any_order_does_not_change_the_document() {
+    let path = sample("content-choose-rows.pdf");
+    let doc = Opened::file(&path);
+    let (key, found) = objects(&doc, 0, Grouping::Paragraphs);
+    let row = |line| LineId { text: 0, line };
+    let (target, text) = found.join_lines(key, &[row(2), row(1), row(2)]).unwrap();
+    assert_eq!(text.chars.iter().collect::<String>(), PARAGRAPH[1..3].join(" "));
+    assert_eq!(text.looks_of.len(), text.chars.len());
+    assert_eq!(text.lines.len(), 2);
+    for (i, line) in text.lines.iter().enumerate() {
+        assert_eq!(line.origin, found.texts[0].lines[i + 1].origin);
+        assert_eq!(line.edges.len(), line.chars.len() + 1);
+    }
+    let edit = TextEdit { page: doc.ids()[0], target, chars: unchanged(&text), shape: text.shape };
+    doc.session.draft_text(edit, 1);
+    let draft = wait_draft(&doc, 1);
+    assert_eq!(draft.problem, None);
+    assert_eq!(draft.lines.len(), 2);
+    assert!(!doc.session.status().modified);
+    doc.session.finish_draft(false);
+    doc.settle();
+    assert_eq!(doc.keys()[0], key);
+    assert_eq!(doc.session.status().undo, None);
+    assert_eq!(found.join_lines(key, &[row(9)]).unwrap_err(), JoinError::Missing);
+    assert_eq!(found.join_lines(key, &[]).unwrap_err(), JoinError::Missing);
+}
+
+fn source_row(found: &PageObjects, name: &str) -> LineId {
+    let text = found.texts.iter().position(|t| t.chars.iter().copied().eq(name.chars())).unwrap();
+    LineId { text, line: 0 }
+}
+
+#[test]
+fn chosen_rows_move_in_one_step_then_wrap_as_one_paragraph() {
+    let path = temp("content-manual-paragraph.pdf");
+    let content = "BT /F1 14 Tf 1 0 0 1 72 700 Tm (North star) Tj 1 0 0 1 72 680 Tm (South sea) Tj
+        1 0 0 1 72 660 Tm (West hill) Tj 1 0 0 1 72 570 Tm (Unrelated) Tj ET";
+    save(&build(&[([595.0, 842.0], content.into())]), &path, None);
+    let doc = Opened::file(&path);
+    let (key, found) = objects(&doc, 0, Grouping::Lines);
+    let names = ["North star", "South sea", "West hill", "Unrelated"];
+    let rows = names.map(|name| source_row(&found, name));
+    let (target, text) = found.join_lines(key, &[rows[2], rows[0], rows[1]]).unwrap();
+    assert_eq!(text.chars.iter().collect::<String>(), "North star South sea West hill");
+    assert!(text.shape.wraps);
+    assert!((text.shape.pitch - 20.0).abs() < 0.01);
+    let delta = Point::new(30.0, 10.0);
+    let shape = Shape { offset: delta, ..text.shape };
+    let page = doc.ids()[0];
+    let edit = TextEdit { page, target: target.clone(), chars: unchanged(&text), shape };
+    doc.session.change_text(edit);
+    doc.settle();
+    let (after, moved) = objects(&doc, 0, Grouping::Lines);
+    assert_ne!(after, key);
+    for (i, name) in names.iter().enumerate() {
+        let start = found.texts[rows[i].text].lines[0].origin;
+        let end = moved.texts[source_row(&moved, name).text].lines[0].origin;
+        let shift = if i == 3 { Point::default() } else { delta };
+        assert!((end.x - start.x - shift.x).abs() < 0.01 && (end.y - start.y - shift.y).abs() < 0.01, "{name}");
+    }
+    doc.session.undo();
+    doc.settle();
+    assert_eq!(doc.keys()[0], key);
+    assert_eq!(doc.session.status().undo, None);
+    doc.session.redo();
+    doc.settle();
+    assert_eq!(doc.keys()[0], after);
+    doc.session.undo();
+    doc.settle();
+    let edit = TextEdit { page, target, chars: typed("Days and sun and rain", Some(0)), shape: text.shape };
+    doc.session.draft_text(edit, 9);
+    let draft = wait_draft(&doc, 9);
+    assert_eq!(draft.problem, None);
+    assert!(draft.lines.len() >= 2);
+    doc.session.finish_draft(true);
+    doc.settle();
+    assert_eq!(doc.session.status().undo, Some(Action::EditText));
+    doc.session.save();
+    doc.settle();
+    let saved = Opened::file(&path);
+    let (_, found) = objects(&saved, 0, Grouping::Lines);
+    let words: Vec<String> = found.texts.iter().map(|t| t.chars.iter().collect()).collect();
+    assert_eq!(
+        words.join(" ").split_whitespace().collect::<Vec<_>>(),
+        ["Days", "and", "sun", "and", "rain", "Unrelated"]
+    );
+}
+
+#[test]
+fn manual_rows_preserve_hyphens_and_reject_columns_and_mixed_directions() {
+    let path = temp("content-row-direction.pdf");
+    let content = "BT /F1 12 Tf 1 0 0 1 72 700 Tm (part-) Tj 1 0 0 1 72 684 Tm (two) Tj
+        1 0 0 1 300 700 Tm (other) Tj 0 1 -1 0 360 540 Tm (vertical) Tj ET";
+    save(&build(&[([595.0, 842.0], content.into())]), &path, None);
+    let doc = Opened::file(&path);
+    let (key, found) = objects(&doc, 0, Grouping::Lines);
+    let [a, b, c, d] = ["part-", "two", "other", "vertical"].map(|s| source_row(&found, s));
+    let (_, text) = found.join_lines(key, &[b, a]).unwrap();
+    assert_eq!(text.chars.iter().collect::<String>(), "part-two");
+    assert_eq!(found.join_lines(key, &[a, c]).unwrap_err(), JoinError::SameBaseline);
+    assert_eq!(found.join_lines(key, &[a, d]).unwrap_err(), JoinError::DifferentDirection);
 }
 
 #[test]

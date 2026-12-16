@@ -157,6 +157,7 @@ impl OpenDraft {
             thing: match &self.subject {
                 Subject::Text(TextTarget::New { .. }, _) => Thing::NewText,
                 Subject::Text(TextTarget::Existing { index, .. }, _) => Thing::Text(*index),
+                Subject::Text(TextTarget::Lines { .. }, _) => Thing::SelectedLines,
                 Subject::Picture(_, index) => Thing::Picture(*index),
             },
             place: lifted.place,
@@ -412,7 +413,10 @@ impl Actor {
     fn open_draft(&self, edit: &DraftEdit) -> Result<OpenDraft> {
         let key = match edit {
             DraftEdit::Text(TextEdit { target: TextTarget::New { .. }, .. }) => None,
-            DraftEdit::Text(TextEdit { target: TextTarget::Existing { key, .. }, .. }) => Some(*key),
+            DraftEdit::Text(TextEdit {
+                target: TextTarget::Existing { key, .. } | TextTarget::Lines { key, .. },
+                ..
+            }) => Some(*key),
             DraftEdit::Picture { key, .. } => Some(*key),
         };
         let page = edit.page();
@@ -438,6 +442,9 @@ impl Actor {
                         let length = dir.x.hypot(dir.y);
                         let size = edit.chars.first().and_then(|c| c.size).unwrap_or(12.0);
                         TextBlock::new(from_view.apply(at), Point::new(dir.x / length, dir.y / length), size)
+                    }
+                    TextTarget::Lines { ref glyphs, .. } => {
+                        TextBlock::selected(&model, glyphs).ok_or_else(|| Error::new(OUTDATED))?
                     }
                     TextTarget::Existing { grouping, index, .. } => {
                         let mut all = blocks(&model, grouping);
@@ -467,7 +474,7 @@ impl Actor {
             }
             let action = match draft.subject {
                 Subject::Text(TextTarget::New { .. }, _) => Action::AddText,
-                Subject::Text(TextTarget::Existing { .. }, _) => Action::EditText,
+                Subject::Text(TextTarget::Existing { .. } | TextTarget::Lines { .. }, _) => Action::EditText,
                 Subject::Picture(..) => Action::ChangePicture,
             };
             self.remember(action, vec![(draft.index, draft.before)]);

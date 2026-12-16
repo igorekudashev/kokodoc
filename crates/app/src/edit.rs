@@ -5,8 +5,10 @@
 //! the screen is always what will be saved.
 
 mod bar;
+mod rows;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::egui::{
     self, Color32, CursorIcon, Event, ImeEvent, Key, Painter, PointerButton, Pos2, Rect, Response, Shape as EguiShape,
@@ -60,6 +62,32 @@ struct Awaited {
     page: PageId,
     /// Where it is; the last picture of the page if unknown.
     quad: Option<Quad>,
+    /// First revision that includes the completed picture operation, not a transient draft.
+    ready_at: Option<Arc<AtomicU64>>,
+}
+
+impl Awaited {
+    fn changed(session: &Session, page: PageId, matrix: &Matrix) -> Self {
+        let ready_at = Arc::new(AtomicU64::new(u64::MAX));
+        let done = Arc::clone(&ready_at);
+        let shared = Arc::clone(session.shared());
+        session.when_done(move || {
+            done.store(shared.status().revision, Ordering::Release);
+            shared.wake();
+        });
+        Self { page, quad: Some(unit_quad(matrix)), ready_at: Some(ready_at) }
+    }
+
+    fn pending(&self, page: PageId, revision: u64) -> bool {
+        self.page == page && self.ready_at.as_ref().is_some_and(|r| r.load(Ordering::Acquire) > revision)
+    }
+}
+
+/// A click made before the page model has caught up with a change.
+struct TextClick {
+    page: PageId,
+    at: Point,
+    row: bool,
 }
 
 #[derive(Default)]
@@ -69,10 +97,12 @@ pub struct EditMode {
     /// The next click on a page begins a new text.
     pub adding_text: bool,
     typing: Option<Typing>,
+    rows: Option<rows::RowSelection>,
+    row_note: Option<&'static str>,
     picture: Option<ChosenPicture>,
     awaited: Option<Awaited>,
-    /// Typing begins in the text at this place as soon as the texts of the page are known.
-    wanted: Option<(PageId, Point)>,
+    /// A regular click, optionally followed by more Ctrl+clicks on the same page.
+    wanted: Vec<TextClick>,
     /// What was under the pointer when the right button was clicked.
     under: Editing,
     gesture: Option<Gesture>,
@@ -143,7 +173,7 @@ impl EditMode {
         self.active = active;
         self.adding_text = false;
         self.picture = None;
-        self.wanted = None;
+        self.awaited = None;
         if active && system_fonts_if_ready().is_none() {
             std::thread::spawn(system_fonts);
         }
@@ -151,12 +181,15 @@ impl EditMode {
 
     /// Chooses the picture that was just added to a page.
     pub fn await_picture(&mut self, page: PageId) {
-        self.awaited = Some(Awaited { page, quad: None });
+        self.awaited = Some(Awaited { page, quad: None, ready_at: None });
     }
 
     /// Ends typing and keeps the text.
     pub fn finish(&mut self, session: &Session) {
         self.gesture = None;
+        self.wanted.clear();
+        self.rows = None;
+        self.row_note = None;
         let Some(mut typing) = self.typing.take() else { return };
         self.dropped = self.lift_of(&typing);
         self.send(&mut typing, session);
@@ -197,6 +230,7 @@ impl EditMode {
         let (original, thing) = match typing.target {
             TextTarget::Existing { key, index, .. } => (key, Thing::Text(index)),
             TextTarget::New { .. } => (self.new_text_on?, Thing::NewText),
+            TextTarget::Lines { key, .. } => (key, Thing::SelectedLines),
         };
         let offset = typing.shape().offset;
         Some(Lift { original, thing, place: Matrix::translate(offset.x, offset.y) })
@@ -236,7 +270,14 @@ impl EditMode {
 
     /// Begins to edit the text at a place.
     pub fn edit_text_at(&mut self, page: PageId, at: Point) {
-        self.wanted = Some((page, at));
+        self.queue_click(page, at, false);
+    }
+
+    fn queue_click(&mut self, page: PageId, at: Point, row: bool) {
+        if !row || self.wanted.first().is_some_and(|first| first.page != page) {
+            self.wanted.clear();
+        }
+        self.wanted.push(TextClick { page, at, row });
     }
 
     /// Begins a new text whose upper edge is at a place.
@@ -383,6 +424,8 @@ impl EditMode {
         let matrix = chosen.matrix;
         let pressed = |key: Key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
         if pressed(Key::Escape) {
+            self.wanted.clear();
+            self.awaited = None;
             self.picture = None;
             return;
         }
@@ -413,7 +456,7 @@ impl EditMode {
         let Some(chosen) = &mut self.picture else { return };
         session.place_picture(chosen.page, chosen.key, chosen.index, matrix);
         chosen.matrix = matrix;
-        self.awaited = Some(Awaited { page: chosen.page, quad: Some(unit_quad(&matrix)) });
+        self.awaited = Some(Awaited::changed(session, chosen.page, &matrix));
     }
 
     /// Page and number of the chosen picture, for commands that need a file.
@@ -421,10 +464,10 @@ impl EditMode {
         self.picture.as_ref().map(|p| (p.page, p.key, p.index))
     }
 
-    /// The picture is about to be replaced: it will be chosen again at the same place.
-    pub fn await_replacement(&mut self) {
+    /// Chooses the replacement at the same place once the page is ready.
+    pub fn await_replacement(&mut self, session: &Session) {
         if let Some(chosen) = &self.picture {
-            self.awaited = Some(Awaited { page: chosen.page, quad: Some(unit_quad(&chosen.matrix)) });
+            self.awaited = Some(Awaited::changed(session, chosen.page, &chosen.matrix));
         }
     }
 
@@ -453,6 +496,7 @@ impl EditMode {
         for page in visible {
             let entry = &status.pages.entries[page];
             if Some(entry.id) != busy_page
+                && !self.awaited.as_ref().is_some_and(|a| a.pending(entry.id, status.revision))
                 && entry.layers.is_none()
                 && let Some(found) = session.page_objects(entry.key, self.grouping)
             {
@@ -470,20 +514,23 @@ impl EditMode {
         }
 
         let place = Place { ui, view };
-        if let Some((page, at)) = self.wanted
+        if let Some(page) = self.wanted.first().map(|click| click.page)
             && let Some((number, ..)) = objects.iter().find(|(_, id, ..)| *id == page)
         {
-            self.wanted = None;
-            if let Some((_, Hit::Text(index))) = hit(&objects, *number, at, view.zoom()) {
-                self.begin_text(&objects, *number, index, at);
-                // On big pages the press on the grip can arrive before the text model is ready.
-                if response.is_pointer_button_down_on()
-                    && let Some(start) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_down()))
-                    && let Some(drag @ Gesture::MoveText { .. }) =
-                        self.text_gesture(&place, status, start, view.locate_on(*number, start))
-                {
-                    self.gesture = Some(drag);
+            for click in std::mem::take(&mut self.wanted) {
+                if click.row {
+                    self.point_row(&place, session, &objects, (*number, page, click.at), true);
+                } else if let Some((_, Hit::Text(index))) = hit(&objects, *number, click.at, view.zoom()) {
+                    self.begin_text(&objects, *number, index, click.at);
                 }
+            }
+            // On big pages the press on the grip can arrive before the text model is ready.
+            if response.is_pointer_button_down_on()
+                && let Some(start) = ui.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_down()))
+                && let Some(drag @ Gesture::MoveText { .. }) =
+                    self.text_gesture(&place, status, start, view.locate_on(*number, start))
+            {
+                self.gesture = Some(drag);
             }
         }
 
@@ -526,7 +573,7 @@ impl EditMode {
 
         self.show_typing(&place, painter, status);
         self.show_picture(&place, painter, status);
-        self.pointer(ui, response, &place, session, status, &objects, at);
+        self.pointer(response, &place, session, status, &objects, at, target.map(|(_, hit)| hit));
         if let Some(mut typing) = self.typing.take() {
             // A text that is lifted off the page can be dragged without asking the document.
             let is_dragged = matches!(self.gesture, Some(Gesture::MoveText { moved: true, .. }));
@@ -576,20 +623,25 @@ impl EditMode {
         let Some((_, id, key, found)) = objects.iter().find(|(number, ..)| *number == page) else { return };
         let target = TextTarget::Existing { key: *key, grouping: self.grouping, index };
         let text = Arc::new(found.texts[index].clone());
-        let mut typing = Typing::existing(*id, target, text, 0, self.version);
+        let typing = Typing::existing(*id, target, text, 0, self.version);
+        self.start_typing(typing, rows::RowSelection::from_text(*key, found, index), at);
+    }
+
+    fn start_typing(&mut self, mut typing: Typing, rows: rows::RowSelection, at: Point) {
         typing.place_caret(typing.index_at(at), false);
         typing.prepare();
         self.typing = Some(typing);
+        self.rows = Some(rows);
+        self.row_note = None;
         self.picture = None;
+        self.awaited = None;
+        self.wanted.clear();
+        self.gesture = None;
     }
 
     fn choose_awaited(&mut self, objects: &[(usize, PageId, PageKey, Arc<PageObjects>)]) {
         let Some(awaited) = &self.awaited else { return };
         let Some((_, page, key, found)) = objects.iter().find(|(_, id, ..)| *id == awaited.page) else { return };
-        // The page as it was before the change.
-        if self.picture.as_ref().is_some_and(|p| p.key == *key && p.page == *page) {
-            return;
-        }
         let center = |q: &Quad| q.bounds().center();
         let index = match &awaited.quad {
             None => found.pictures.len().checked_sub(1),
@@ -652,6 +704,12 @@ impl EditMode {
         let ahead = vec2(ahead.x, ahead.y) * place.view.zoom();
         let painter = &painter.clone();
         let rect = place.view.page_rect(page).translate(ahead);
+        if !typing.changed && matches!(typing.target, TextTarget::Lines { .. }) {
+            for row in typing.lines() {
+                let fill = Color32::from_rgba_unmultiplied(48, 162, 240, 36);
+                painter.add(quad_shape(rect, place.view.zoom(), &rows::line_quad(row), fill));
+            }
+        }
         for quad in typing.selection_shapes() {
             painter.add(quad_shape(rect, place.view.zoom(), &quad, SELECTION));
         }
@@ -728,12 +786,10 @@ impl EditMode {
         }
     }
 
-    fn picture_handle(&self, place: &Place, status: &Status, at: Pos2, p: Point) -> Option<Handle> {
+    fn picture_handle(&self, place: &Place, status: &Status, at: Pos2, target: Option<Hit>) -> Option<Handle> {
         let chosen = self.picture.as_ref()?;
         let page = status.pages.index_of_id(chosen.page)?;
-        let screen = |h: &Handle| place.screen(page, chosen.matrix.apply(Point::new(h.x, h.y)));
-        let near = HANDLES.iter().copied().find(|h| screen(h).distance(at) < GRAB + 3.0);
-        near.or_else(|| unit_quad(&chosen.matrix).contains(p).then_some(INSIDE))
+        chosen.handle(at, target, |p| place.screen(page, p))
     }
 
     // ---- pointer ----
@@ -741,21 +797,42 @@ impl EditMode {
     #[allow(clippy::too_many_arguments)]
     fn pointer(
         &mut self,
-        ui: &Ui,
         response: &Response,
         place: &Place,
         session: &Session,
         status: &Status,
         objects: &[(usize, PageId, PageKey, Arc<PageObjects>)],
         at: Option<Pos2>,
+        target: Option<Hit>,
     ) {
+        let ui = place.ui;
         let Some(at) = at else { return };
         let Some((page, p)) = place.view.locate(at) else { return };
         let own_page = |id: PageId| status.pages.index_of_id(id) == Some(page);
         let on_text_page = self.typing.as_ref().is_some_and(|t| own_page(t.page));
         let on_picture_page = self.picture.as_ref().is_some_and(|c| own_page(c.page));
 
+        let pressed = ui.input(|i| i.pointer.primary_pressed())
+            && response.contains_pointer()
+            && response.is_pointer_button_down_on();
+        if pressed {
+            // Fields of the bar give the keys back to the page.
+            ui.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+            self.row_note = None;
+            let id = status.pages.entries[page].id;
+            if self.awaited.as_ref().is_some_and(|a| a.page == id) && self.typing.is_none() && !self.adding_text {
+                // Starting a draft against the old page key would silently discard the next text edit.
+                self.queue_click(id, p, rows::ctrl(ui));
+                return;
+            }
+            self.wanted.clear();
+        }
         if response.contains_pointer() && self.gesture.is_none() {
+            if !self.adding_text && rows::ctrl(ui) {
+                let id = status.pages.entries[page].id;
+                self.point_row(place, session, objects, (page, id, p), pressed);
+                return;
+            }
             let cursor = if self.adding_text {
                 CursorIcon::Crosshair
             } else if on_text_page && let Some(gesture) = self.text_gesture(place, status, at, p) {
@@ -764,23 +841,20 @@ impl EditMode {
                     Gesture::Widen { .. } => CursorIcon::ResizeHorizontal,
                     _ => CursorIcon::Text,
                 }
-            } else if on_picture_page && let Some(handle) = self.picture_handle(place, status, at, p) {
+            } else if on_picture_page && let Some(handle) = self.picture_handle(place, status, at, target) {
                 if handle == INSIDE { CursorIcon::Move } else { CursorIcon::ResizeNwSe }
             } else {
-                match hit(objects, page, p, place.view.zoom()) {
-                    Some((_, Hit::Text(_))) => CursorIcon::Text,
-                    Some((_, Hit::Picture(_))) => CursorIcon::PointingHand,
+                match target {
+                    Some(Hit::Text(_)) => CursorIcon::Text,
+                    Some(Hit::Picture(_)) => CursorIcon::PointingHand,
                     None => CursorIcon::Default,
                 }
             };
             ui.ctx().set_cursor_icon(cursor);
         }
 
-        let pressed = ui.input(|i| i.pointer.primary_pressed()) && response.contains_pointer();
-        if pressed && response.is_pointer_button_down_on() {
-            // Fields of the bar give the keys back to the page.
-            ui.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
-            self.press(ui, place, session, status, objects, (page, at, p));
+        if pressed {
+            self.press(place, session, status, objects, (page, at, p), target);
             return;
         }
         if response.dragged_by(PointerButton::Primary) {
@@ -801,13 +875,14 @@ impl EditMode {
 
     fn press(
         &mut self,
-        ui: &Ui,
         place: &Place,
         session: &Session,
         status: &Status,
         objects: &[(usize, PageId, PageKey, Arc<PageObjects>)],
         (page, at, p): (usize, Pos2, Point),
+        target: Option<Hit>,
     ) {
+        let ui = place.ui;
         let now = ui.input(|i| i.time);
         self.caret_since = now;
         let id = status.pages.entries[page].id;
@@ -824,7 +899,7 @@ impl EditMode {
             return;
         }
         if self.picture.as_ref().is_some_and(|c| c.page == id)
-            && let Some(handle) = self.picture_handle(place, status, at, p)
+            && let Some(handle) = self.picture_handle(place, status, at, target)
             && let Some(chosen) = &self.picture
         {
             let matrix = chosen.matrix;
@@ -838,12 +913,12 @@ impl EditMode {
             return self.add_text_at(id, p);
         }
         let Some((_, _, key, found)) = objects.iter().find(|(number, ..)| *number == page) else { return };
-        match hit(objects, page, p, place.view.zoom()) {
-            Some((_, Hit::Text(index))) => {
+        match target {
+            Some(Hit::Text(index)) => {
                 self.begin_text(objects, page, index, p);
                 self.gesture = Some(Gesture::Select);
             }
-            Some((_, Hit::Picture(index))) => {
+            Some(Hit::Picture(index)) => {
                 let matrix = found.pictures[index].matrix;
                 self.picture = Some(ChosenPicture { page: id, key: *key, index, matrix });
                 // A picture that fills the page is usually its background: it only moves when chosen before.
@@ -931,12 +1006,24 @@ impl EditMode {
         session.finish_draft(moved);
         if let Some(chosen) = self.picture.as_ref().filter(|_| moved) {
             self.dropped = Some(chosen.lift());
-            self.awaited = Some(Awaited { page: chosen.page, quad: Some(unit_quad(&chosen.matrix)) });
+            self.awaited = Some(Awaited::changed(session, chosen.page, &chosen.matrix));
         }
     }
 }
 
 impl ChosenPicture {
+    /// Selection should not turn a background into an invisible handle over the text.
+    fn handle(&self, at: Pos2, target: Option<Hit>, screen: impl Fn(Point) -> Pos2) -> Option<Handle> {
+        if matches!(target, Some(Hit::Text(_))) {
+            return None;
+        }
+        let near = HANDLES.iter().copied().find(|h| {
+            let center = screen(self.matrix.apply(Point::new(h.x, h.y)));
+            center.distance(at) < GRAB + 3.0
+        });
+        near.or_else(|| (target == Some(Hit::Picture(self.index))).then_some(INSIDE))
+    }
+
     fn lift(&self) -> Lift {
         Lift { original: self.key, thing: Thing::Picture(self.index), place: self.matrix }
     }
@@ -1056,6 +1143,23 @@ fn covers(picture: &Picture, text: &Text) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_background_does_not_capture_text_or_other_pictures() {
+        let chosen = ChosenPicture {
+            page: PageId(1),
+            key: PageKey(1),
+            index: 3,
+            matrix: Matrix::new(600.0, 0.0, 0.0, -800.0, 0.0, 800.0),
+        };
+        let screen = |p: Point| pos2(p.x, p.y);
+        let inside = pos2(120.0, 190.0);
+        assert_eq!(chosen.handle(inside, Some(Hit::Text(0)), screen), None);
+        assert_eq!(chosen.handle(inside, Some(Hit::Picture(1)), screen), None);
+        assert_eq!(chosen.handle(inside, Some(Hit::Picture(3)), screen), Some(INSIDE));
+        assert_eq!(chosen.handle(Pos2::ZERO, Some(Hit::Text(2)), screen), None);
+        assert_eq!(chosen.handle(Pos2::ZERO, None, screen), Some(Handle { x: 0.0, y: 1.0 }));
+    }
 
     #[test]
     fn handles_scale_and_keep_the_opposite_side() {

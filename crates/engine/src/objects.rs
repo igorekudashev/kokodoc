@@ -1,6 +1,10 @@
 //! What can be edited on a page, described in the coordinates of the user interface: points from the upper
 //! left corner of the page, y down.
 
+mod manual;
+use manual::SourceLine;
+pub use manual::{JoinError, LineId};
+
 use std::ops::Range;
 
 use kokodoc_mupdf::sysfont::system_fonts;
@@ -122,6 +126,8 @@ pub struct Text {
     pub looks: Vec<Look>,
     pub lines: Vec<TextLine>,
     pub shape: Shape,
+    /// The immutable original rows, independent of automatic paragraph grouping.
+    source: Vec<SourceLine>,
     /// See [`Picture::order`].
     pub order: usize,
 }
@@ -196,6 +202,7 @@ impl Text {
         });
         Self {
             quad: block.quad().transform(to_view),
+            source: block.lines.iter().map(SourceLine::of).collect(),
             chars: block.chars.iter().map(|c| c.c).collect(),
             looks_of,
             looks: looks.into_iter().map(|(_, look)| look).collect(),
@@ -249,6 +256,8 @@ pub enum TextTarget {
     New { at: Point },
     /// Text number `index` of the page as it looked under this key.
     Existing { key: PageKey, grouping: Grouping, index: usize },
+    /// Selected rows in reading order, identified by their first glyph on this version of the page.
+    Lines { key: PageKey, glyphs: Vec<usize> },
 }
 
 #[derive(Clone, Debug, PartialEq)]

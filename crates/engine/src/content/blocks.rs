@@ -84,10 +84,24 @@ impl TextBlock {
     }
 
     fn from_lines(lines: Vec<Line>) -> Self {
+        Self::collect_lines(lines, false)
+    }
+
+    /// The user chose the line breaks. A visible hyphen may belong to a name or an identifier.
+    pub(crate) fn manual(lines: Vec<Line>) -> Self {
+        Self::collect_lines(lines, true)
+    }
+
+    fn collect_lines(lines: Vec<Line>, manual: bool) -> Self {
         let first = &lines[0];
         let mut block = Self { scope: first.scope, ..Self::new(first.origin, first.dir, first.size) };
         for (number, line) in lines.iter().enumerate() {
-            if number > 0 && !block.chars.last().is_some_and(|c| c.soft || c.c.is_whitespace()) {
+            let separate = if manual {
+                manual_space(block.chars.last().map(|c| c.c), line.chars.first().map(|c| c.c))
+            } else {
+                number > 0 && !block.chars.last().is_some_and(|c| c.soft || c.c.is_whitespace())
+            };
+            if separate {
                 block.chars.push(BlockChar { c: ' ', place: None, soft: false });
             }
             block.starts.push(block.chars.len());
@@ -96,7 +110,7 @@ impl TextBlock {
             block.chars.extend(line.chars.iter().enumerate().map(|(i, c)| BlockChar {
                 c: c.c,
                 place: Some((number, i)),
-                soft: i == last && next.is_some_and(|next| splits_word(line, next)),
+                soft: !manual && i == last && next.is_some_and(|next| splits_word(line, next)),
             }));
         }
         block.right = lines.iter().map(|l| first.to_local(l.origin).x + l.visible_width()).fold(0.0, f32::max);
@@ -139,6 +153,12 @@ impl TextBlock {
             lr: self.at(area.x1, area.y0),
         }
     }
+}
+
+/// A virtual space is part of the editable text, but has no corresponding PDF glyph.
+pub(crate) fn manual_space(left: Option<char>, right: Option<char>) -> bool {
+    left.is_some_and(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{2010}' | '\u{ad}'))
+        && right.is_some_and(|c| !c.is_whitespace())
 }
 
 /// Whether the hyphen at the end of a line is there only because of the line break.

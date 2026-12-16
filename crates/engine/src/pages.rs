@@ -87,6 +87,7 @@ pub struct Layers {
 pub enum Thing {
     NewText,
     Text(usize),
+    SelectedLines,
     Picture(usize),
 }
 

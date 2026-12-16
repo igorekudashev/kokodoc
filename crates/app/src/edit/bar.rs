@@ -62,7 +62,14 @@ impl EditMode {
                 }
             }
             theme::divider(ui);
-            ui.label(RichText::new("Щёлкните текст или картинку").color(theme::weak(ui)));
+            let tip = if narrow {
+                "Ctrl + щелчок по строкам"
+            } else {
+                "Ctrl + щелчок по строкам объединяет их в абзац"
+            };
+            ui.add(Label::new(RichText::new(tip).color(theme::weak(ui))).truncate()).on_hover_text(
+                "Щёлкните текст или картинку для правки. С Ctrl можно добавлять и убирать отдельные строки.",
+            );
         }
     }
 
@@ -150,11 +157,21 @@ impl EditMode {
             let missing: HashSet<char> = typing.missing.iter().copied().collect();
             Some(format!("Ни в одном шрифте нет знака {}", missing.iter().collect::<String>()))
         } else {
-            None
+            self.row_note.map(str::to_owned)
         };
         if let Some(note) = note {
             let text = RichText::new(&note).color(ui.visuals().error_fg_color);
             ui.add(Label::new(text).truncate()).on_hover_text(note);
+        } else if !typing.changed
+            && let Some(rows) = &self.rows
+        {
+            let tip = "Ctrl + щелчок добавляет или убирает строку";
+            let label = if matches!(typing.target, kokodoc_engine::objects::TextTarget::Lines { .. }) {
+                format!("Выбрано строк: {}", rows.ids.len())
+            } else {
+                tip.to_owned()
+            };
+            ui.add(Label::new(RichText::new(label).color(theme::weak(ui))).truncate()).on_hover_text(tip);
         }
     }
 

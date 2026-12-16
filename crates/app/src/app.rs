@@ -295,8 +295,8 @@ impl App {
                     match replace {
                         None => tab.session.add_picture(page, source, at),
                         Some((key, picture)) => {
-                            tab.edit.await_replacement();
                             tab.session.replace_picture(page, key, picture, source);
+                            tab.edit.await_replacement(&tab.session);
                         }
                     }
                 }

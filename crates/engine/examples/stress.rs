@@ -18,7 +18,7 @@ use kokodoc_engine::content::Align;
 use kokodoc_engine::content::fonts::face_id;
 use kokodoc_engine::forms::{FieldKind, FieldValue};
 use kokodoc_engine::images::PictureSource;
-use kokodoc_engine::objects::{EditChar, Grouping, PageObjects, Shape, TextEdit, TextTarget};
+use kokodoc_engine::objects::{EditChar, Grouping, LineId, PageObjects, Shape, TextEdit, TextTarget};
 use kokodoc_engine::pages::{PageEntry, PageId, PageKey};
 use kokodoc_engine::pdf::{Document, LIST_ANNOTS, LIST_WIDGETS, Matrix, Point};
 use kokodoc_engine::render::{Renderer, TileId};
@@ -248,10 +248,21 @@ impl Run {
             (TextTarget::New { at }, Vec::new(), Shape { offset: Point::new(0.0, 0.0), ..shape })
         } else {
             let index = self.random.next(objects.texts.len());
-            let text = &objects.texts[index];
+            // Include partial paragraphs and separately detected lines in the same save/undo checks.
+            let manual = if self.random.next(4) == 0 {
+                let row = |text, line| LineId { text, line };
+                let second = if objects.texts[index].lines.len() > 1 { row(index, 1) } else { row(index + 1, 0) };
+                objects.join_lines(entry.key, &[second, row(index, 0)]).ok()
+            } else {
+                None
+            };
+            let (target, text) = match manual {
+                Some((target, ref text)) => (target, text),
+                None => (TextTarget::Existing { key: entry.key, grouping, index }, &objects.texts[index]),
+            };
             let char = |(i, &c)| EditChar { c, keep: Some(i), like: Some(i), face: None, size: None, color: None };
             let chars = text.chars.iter().enumerate().map(char).collect::<Vec<EditChar>>();
-            (TextTarget::Existing { key: entry.key, grouping, index }, chars, text.shape)
+            (target, chars, text.shape)
         };
         let versions = 1 + self.random.next(4);
         let before = self.entries();
@@ -285,7 +296,10 @@ impl Run {
             }
         }
         let keep = self.random.next(5) > 0;
-        self.note(format!("text: new {is_new}, {versions} versions, kept {keep}, left open {leave_open}"));
+        let joined = matches!(target, TextTarget::Lines { .. });
+        self.note(format!(
+            "text: new {is_new}, joined {joined}, {versions} versions, kept {keep}, left open {leave_open}"
+        ));
         if leave_open {
             return Ok(());
         }
@@ -444,6 +458,9 @@ impl Run {
 
     /// Back to the beginning and forward again.
     fn travel_far(&mut self) -> Outcome {
+        // A layered draft has a temporary key. Freeze it as a history step before counting undos,
+        // even when the previous operation left the draft open on a page with no earlier history.
+        self.session.finish_draft(true);
         self.finish_step()?;
         let keys = self.keys();
         let mut count = 0;
