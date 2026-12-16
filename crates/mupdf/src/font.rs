@@ -135,7 +135,7 @@ impl Font<'_> {
 
 /// A font file opened to measure and embed new text.
 pub struct FontFile {
-    raw: *mut ffi::fz_font,
+    pub(crate) raw: *mut ffi::fz_font,
 }
 
 // Reference counted under MuPDF's locks; FreeType access is serialised by MuPDF as well.

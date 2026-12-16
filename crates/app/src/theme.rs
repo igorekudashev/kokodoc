@@ -117,11 +117,81 @@ pub fn install(ctx: &egui::Context) {
 
 pub const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6F, 0xDE);
 
+pub fn paper(ctx: &egui::Context, brightness: u8) -> Color32 {
+    if ctx.theme() == egui::Theme::Dark {
+        Color32::from_gray(((u16::from(brightness) * 255 + 50) / 100) as u8)
+    } else {
+        Color32::WHITE
+    }
+}
+
+pub fn strip(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { Color32::from_rgb(24, 27, 33) } else { Color32::from_gray(234) }
+}
+
+/// Keep the same switch available on the start page and in every document.
+pub fn controls(ui: &mut Ui, settings: &mut crate::settings::Settings) -> bool {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let dark = ui.visuals().dark_mode;
+    let before = (settings.dark, settings.paper);
+    let config = MenuConfig::default().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let arrow = egui::Button::new(RichText::new(icon::DOWN).font(icon_font(11.0))).frame_when_inactive(false);
+    let (menu, _) = MenuButton::from_button(arrow).config(config).ui(ui, |ui| {
+        ui.set_min_width(214.);
+        ui.label(RichText::new("Оформление").font(semibold(14.)));
+        for (choice, label) in [(None, "Как в Windows"), (Some(false), "Светлая тема"), (Some(true), "Тёмная тема")]
+        {
+            if ui.selectable_label(settings.dark == choice, label).clicked() {
+                settings.dark = choice;
+            }
+        }
+        ui.separator();
+        ui.add_enabled_ui(dark, |ui| {
+            ui.label("Яркость страниц в тёмной теме");
+            ui.spacing_mut().slider_width = 148.;
+            ui.add(egui::Slider::new(&mut settings.paper, 50..=100).suffix(" %"));
+            ui.label(RichText::new("100 % — исходные цвета").small().color(weak(ui)));
+        });
+    });
+    menu.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Оформление"));
+    menu.on_hover_text("Оформление и яркость страниц");
+
+    let (rect, toggle) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+    let hint = if dark { "Включить светлую тему" } else { "Включить тёмную тему" };
+    toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    let fill = if toggle.hovered() { ui.visuals().widgets.hovered.weak_bg_fill } else { strip(ui) };
+    let center = rect.center();
+    let ink = ui.visuals().text_color();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5., fill);
+    if dark {
+        let stroke = Stroke::new(1.3, ink);
+        painter.circle_stroke(center, 4., stroke);
+        for i in 0..8 {
+            let dir = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+            painter.line_segment([center + dir * 6., center + dir * 8.], stroke);
+        }
+    } else {
+        painter.circle_filled(center, 7.5, ink);
+        painter.circle_filled(center + vec2(3.2, -2.6), 6.7, fill);
+    }
+    if toggle.on_hover_text(hint).clicked() {
+        settings.dark = Some(!dark);
+    }
+    if before.0 != settings.dark {
+        let preference =
+            settings.dark.map(egui::Theme::from_dark_mode).map(egui::ThemePreference::from).unwrap_or_default();
+        ui.ctx().set_theme(preference);
+    }
+    before != (settings.dark, settings.paper)
+}
+
 fn visuals(dark: bool) -> egui::Visuals {
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     let gray = Color32::from_gray;
     let (panel, window, line, text, hover, press) = if dark {
-        (gray(32), gray(40), gray(58), gray(228), gray(54), gray(66))
+        let rgb = Color32::from_rgb;
+        (rgb(35, 39, 46), rgb(43, 48, 57), rgb(61, 68, 80), rgb(230, 234, 241), rgb(52, 59, 70), rgb(66, 75, 90))
     } else {
         (gray(248), gray(255), gray(218), gray(32), gray(232), gray(220))
     };
@@ -131,7 +201,7 @@ fn visuals(dark: bool) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, line);
     v.window_corner_radius = CornerRadius::same(8);
     v.menu_corner_radius = CornerRadius::same(8);
-    v.extreme_bg_color = if dark { gray(24) } else { gray(255) };
+    v.extreme_bg_color = if dark { Color32::from_rgb(25, 29, 35) } else { gray(255) };
     v.faint_bg_color = hover;
     v.error_fg_color = if dark { Color32::from_rgb(0xFF, 0x9A, 0x8C) } else { Color32::from_rgb(0xB9, 0x28, 0x1B) };
     v.hyperlink_color = if dark { Color32::from_rgb(0x7F, 0xAE, 0xFF) } else { ACCENT };
@@ -149,7 +219,7 @@ fn visuals(dark: bool) -> egui::Visuals {
         w.fg_stroke = Stroke::new(1.0, text);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, line);
-    v.widgets.inactive.weak_bg_fill = if dark { gray(50) } else { gray(236) };
+    v.widgets.inactive.weak_bg_fill = if dark { Color32::from_rgb(47, 53, 63) } else { gray(236) };
     v.widgets.inactive.bg_fill = v.widgets.inactive.weak_bg_fill;
     v.widgets.hovered.weak_bg_fill = hover;
     v.widgets.hovered.bg_fill = hover;
@@ -162,11 +232,11 @@ fn visuals(dark: bool) -> egui::Visuals {
 
 /// Background behind the pages.
 pub fn desk(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_gray(22) } else { Color32::from_gray(226) }
+    if ui.visuals().dark_mode { Color32::from_rgb(20, 23, 28) } else { Color32::from_gray(226) }
 }
 
 pub fn weak(ui: &Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_gray(150) } else { Color32::from_gray(105) }
+    if ui.visuals().dark_mode { Color32::from_rgb(163, 173, 189) } else { Color32::from_gray(105) }
 }
 
 /// Square button with an icon. The hint doubles as the accessible name.

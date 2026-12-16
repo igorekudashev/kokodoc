@@ -52,6 +52,35 @@ fn pages_are_measured_and_drawn() {
 }
 
 #[test]
+fn two_windows_share_the_pool_without_cancelling_each_other() {
+    let paths = [temp("first-window.pdf"), temp("second-window.pdf")];
+    for path in &paths {
+        book(path, 24, None);
+    }
+    let renderer = Renderer::for_windows();
+    let sessions = paths.map(|p| Session::open(&p, &renderer, Arc::new(|| {})));
+    wait("two documents", || sessions.iter().all(|s| s.status().phase == Phase::Ready));
+    let [a, b] = sessions.each_ref().map(|session| {
+        session.status().pages.entries.iter().map(|page| TileId::new(page.key, 0.5, 0, 0, 100, 100)).collect::<Vec<_>>()
+    });
+    renderer.set_wanted_in(1, sessions[0].shared(), a.clone());
+    renderer.set_wanted_in(2, sessions[1].shared(), b.clone());
+    let mut drawn = Vec::new();
+    wait("both windows", || {
+        drawn.extend(renderer.take_results());
+        drawn.len() == a.len() + b.len()
+    });
+    assert!(a.iter().chain(&b).all(|id| drawn.iter().any(|tile| tile.id == *id)));
+    renderer.set_wanted_in(2, sessions[0].shared(), a.clone());
+    renderer.clear_window(1);
+    let [_first, second] = sessions;
+    drop(second);
+    wait("closing a different window", || renderer.is_idle());
+    assert_eq!(renderer.take_results().len(), a.len());
+    renderer.shutdown();
+}
+
+#[test]
 fn search_finds_every_page() {
     let path = temp("session-search.pdf");
     book(&path, 300, None);

@@ -24,19 +24,19 @@ pub(crate) struct TempFile {
 
 impl TempFile {
     /// Next to a file that will be replaced, so that renaming is enough in the end.
-    fn near(target: &Path) -> Self {
+    pub(crate) fn near(target: &Path) -> Self {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let name = target.file_name().unwrap_or_default().to_string_lossy();
         let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         Self { path: target.with_file_name(format!("~{name}.{}-{number}.tmp", std::process::id())) }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Puts the file in the place of another one, which either stays as it is or is replaced completely.
-    fn replace(self, target: &Path) -> Result<()> {
+    pub(crate) fn replace(self, target: &Path) -> Result<()> {
         if std::fs::rename(&self.path, target).is_ok() {
             return Ok(());
         }

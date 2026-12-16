@@ -30,6 +30,7 @@ pub enum Purpose {
     /// A picture for a page, in place of another one if its number is given.
     Picture {
         tab: u64,
+        diagram: bool,
         page: PageId,
         /// Its middle, in points from the upper left corner of the page.
         at: Option<Point>,
@@ -55,8 +56,9 @@ pub type Picked = (Purpose, Vec<PathBuf>);
 pub struct Dialogs {
     results: Arc<Mutex<Vec<Picked>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// Dialogs belong to the main window, which waits for them.
+    /// Dialogs belong to the window that requested them.
     template: rfd::FileDialog,
+    pending: usize,
     /// Prepared answers for automatic tests, which cannot operate a dialog of Windows.
     answers: VecDeque<Vec<PathBuf>>,
 }
@@ -72,11 +74,18 @@ pub fn is_picture(path: &Path) -> bool {
 
 impl Dialogs {
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self { results: Arc::default(), wake, template: rfd::FileDialog::new(), answers: VecDeque::new() }
+        Self { results: Arc::default(), wake, template: rfd::FileDialog::new(), answers: VecDeque::new(), pending: 0 }
     }
 
-    pub fn set_owner(&mut self, window: &eframe::Frame) {
+    pub fn set_owner(
+        &mut self,
+        window: &(impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle),
+    ) {
         self.template = rfd::FileDialog::new().set_parent(window);
+    }
+
+    pub fn pending(&self) -> bool {
+        self.pending > 0
     }
 
     /// The next dialog answers with these files instead of appearing.
@@ -84,12 +93,15 @@ impl Dialogs {
         self.answers.push_back(files);
     }
 
-    pub fn take(&self) -> Vec<Picked> {
-        std::mem::take(&mut *self.results.lock())
+    pub fn take(&mut self) -> Vec<Picked> {
+        let picked = std::mem::take(&mut *self.results.lock());
+        self.pending -= picked.len();
+        picked
     }
 
     /// Shows the dialog for a purpose. `suggestion` is the proposed name for files that will be written.
     pub fn ask(&mut self, purpose: Purpose, suggestion: Option<&Path>) {
+        self.pending += 1;
         if let Some(files) = self.answers.pop_front() {
             self.results.lock().push((purpose, files));
             return (self.wake)();
@@ -101,10 +113,15 @@ impl Dialogs {
             }
             dialog = dialog.set_file_name(path.file_name().unwrap_or_default().to_string_lossy());
         }
+        let diagram = suggestion.is_some_and(kokodoc_engine::vsdx::is_vsdx);
         let pdf: &[&str] = &["pdf"];
         let all: Vec<&str> = pdf.iter().chain(PICTURES).copied().collect();
         let dialog = match &purpose {
-            Purpose::Open => dialog.set_title("Открыть PDF").add_filter("Документы PDF", pdf),
+            Purpose::Open => dialog
+                .set_title("Открыть документ")
+                .add_filter("PDF и схемы Visio", &["pdf", "vsdx"])
+                .add_filter("Документы PDF", pdf)
+                .add_filter("Схемы Visio", &["vsdx"]),
             Purpose::Join => {
                 dialog.set_title("Выберите файлы, которые станут одним документом").add_filter("PDF и картинки", &all)
             }
@@ -113,7 +130,11 @@ impl Dialogs {
                 .add_filter("PDF и картинки", &all)
                 .add_filter("Документы PDF", pdf)
                 .add_filter("Картинки", PICTURES),
+            Purpose::Picture { diagram: true, .. } => {
+                dialog.set_title("Выберите картинку").add_filter("Картинки", &["png", "jpg", "jpeg", "bmp", "gif"])
+            }
             Purpose::Picture { .. } => dialog.set_title("Выберите картинку").add_filter("Картинки", PICTURES),
+            Purpose::SaveAs { .. } if diagram => dialog.set_title("Сохранить как").add_filter("Схема Visio", &["vsdx"]),
             Purpose::SaveAs { .. } => dialog.set_title("Сохранить как").add_filter("Документ PDF", pdf),
             Purpose::Extract { .. } => {
                 dialog.set_title("Сохранить выбранные страницы в новый файл").add_filter("Документ PDF", pdf)
@@ -124,9 +145,11 @@ impl Dialogs {
         let (results, wake) = (self.results.clone(), self.wake.clone());
         std::thread::spawn(move || {
             let files = match purpose {
-                Purpose::SaveAs { .. } | Purpose::Extract { .. } => {
-                    dialog.save_file().map(with_pdf_extension).into_iter().collect()
-                }
+                Purpose::SaveAs { .. } | Purpose::Extract { .. } => dialog
+                    .save_file()
+                    .map(|p| with_extension(p, if diagram { "vsdx" } else { "pdf" }))
+                    .into_iter()
+                    .collect(),
                 Purpose::SaveFile { .. } => dialog.save_file().into_iter().collect(),
                 Purpose::Picture { .. } => dialog.pick_file().into_iter().collect(),
                 _ => dialog.pick_files().unwrap_or_default(),
@@ -137,12 +160,13 @@ impl Dialogs {
     }
 }
 
-fn with_pdf_extension(path: PathBuf) -> PathBuf {
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+fn with_extension(path: PathBuf, extension: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension)) {
         return path;
     }
     let mut name = path.into_os_string();
-    name.push(".pdf");
+    name.push(".");
+    name.push(extension);
     name.into()
 }
 
@@ -186,19 +210,16 @@ fn compare(a: &str, b: &str) -> Ordering {
 
 /// Where the pointer is while files are dragged over the window: Windows sends no mouse events then.
 pub fn drag_position(ctx: &Context) -> Option<Pos2> {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetCursorPos(point: *mut [i32; 2]) -> i32;
-    }
     let Some(window) = ctx.input(|i| i.viewport().inner_rect) else {
         return ctx.pointer_latest_pos(); // automatic tests
     };
-    let mut point = [0; 2];
-    if unsafe { GetCursorPos(&mut point) } == 0 {
-        return None;
-    }
-    let ppp = ctx.pixels_per_point();
-    Some(pos2(point[0] as f32 / ppp, point[1] as f32 / ppp) - window.min.to_vec2())
+    Some(cursor_position()? / ctx.pixels_per_point() - window.min.to_vec2())
+}
+
+pub(crate) fn cursor_position() -> Option<Pos2> {
+    let mut point = windows_sys::Win32::Foundation::POINT::default();
+    let ok = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+    (ok != 0).then(|| pos2(point.x as f32, point.y as f32))
 }
 
 #[cfg(test)]
@@ -216,7 +237,9 @@ mod tests {
 
     #[test]
     fn written_files_are_called_pdf() {
-        assert_eq!(with_pdf_extension("отчёт 1.2".into()), Path::new("отчёт 1.2.pdf"));
-        assert_eq!(with_pdf_extension("A.PDF".into()), Path::new("A.PDF"));
+        assert_eq!(with_extension("отчёт 1.2".into(), "pdf"), Path::new("отчёт 1.2.pdf"));
+        assert_eq!(with_extension("A.VSDX".into(), "vsdx"), Path::new("A.VSDX"));
+        assert_eq!(with_extension("А".into(), "vsdx"), Path::new("А.vsdx"));
+        assert_eq!(with_extension("A.PDF".into(), "pdf"), Path::new("A.PDF"));
     }
 }

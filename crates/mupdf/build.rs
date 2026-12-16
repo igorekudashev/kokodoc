@@ -96,7 +96,16 @@ fn main() {
     shim.include(patched.join("include"));
     core_settings(&mut shim, &mupdf);
     shim.include(manifest.join("shim"));
-    for file in ["kk_core.c", "kk_save.c", "kk_render.c", "kk_objects.c", "kk_fonts.c", "kk_pages.c", "kk_graft.c"] {
+    for file in [
+        "kk_core.c",
+        "kk_save.c",
+        "kk_render.c",
+        "kk_objects.c",
+        "kk_fonts.c",
+        "kk_pages.c",
+        "kk_graft.c",
+        "kk_drawing.c",
+    ] {
         shim.file(manifest.join("shim").join(file));
     }
     shim.compile("kk_shim");

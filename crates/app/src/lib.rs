@@ -4,6 +4,7 @@
 pub mod app;
 pub mod commands;
 pub mod crash;
+mod diagram;
 pub mod edit;
 mod fields;
 pub mod files;

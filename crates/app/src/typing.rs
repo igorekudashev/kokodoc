@@ -85,9 +85,9 @@ enum Kind {
     Other,
 }
 
-pub struct Typing {
+pub struct Typing<T = TextTarget> {
     pub page: PageId,
-    pub target: TextTarget,
+    pub target: T,
     /// The text before the change; `None` for new text.
     original: Option<Arc<Text>>,
     /// Look of new text.
@@ -137,8 +137,67 @@ impl Typing {
         typing
     }
 
+    /// Origin in the coordinate system of the last layout. Movement since then is applied to the entire frame.
+    pub fn layout_origin(&self) -> Point {
+        let start = match (&self.original, &self.target) {
+            (Some(text), _) if !text.lines.is_empty() => text.lines[0].origin,
+            (_, TextTarget::New { at }) => *at,
+            _ => Point::default(),
+        };
+        Point::new(start.x + self.lines_offset.x, start.y + self.lines_offset.y)
+    }
+
+    /// The next version for a PDF document, if there is one.
+    pub fn take_request(&mut self) -> Option<(TextEdit, u64)> {
+        let version = self.next_version()?;
+        let edit =
+            TextEdit { page: self.page, target: self.target.clone(), chars: self.chars.clone(), shape: self.shape };
+        Some((edit, version))
+    }
+}
+
+impl Typing<u32> {
+    /// A diagram owns its label styles and character runs. The shared editor only needs
+    /// the text, positions and shape ID. No PDF text target is created for a label.
+    pub fn label(page: PageId, s: &kokodoc_engine::vsdx::Shape, version: u64) -> Self {
+        let f = s.font();
+        let [_, r, g, b] = f.color.to_be_bytes();
+        let base =
+            Attributes { family: f.name.clone(), size: f.size, bold: f.bold, italic: f.italic, color: [r, g, b] };
+        let shape = Shape {
+            offset: Point::default(),
+            left: 0.,
+            right: s.size.x,
+            wraps: true,
+            pitch: f.size * 1.2,
+            align: match s.alignment() {
+                0 => Align::Left,
+                2 => Align::Right,
+                _ => Align::Center,
+            },
+        };
+        let mut t = Self::new(page, s.id, base, shape, version);
+        t.chars = s
+            .text()
+            .chars()
+            .map(|c| EditChar { c, keep: None, like: None, face: None, size: None, color: None })
+            .collect();
+        t.select(0..usize::MAX);
+        t.prepare();
+        t
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        self.chars.iter().map(|c| c.c).eq(text.chars())
+    }
+    pub fn text(&self) -> String {
+        self.chars.iter().map(|c| c.c).collect()
+    }
+}
+
+impl<T> Typing<T> {
     /// Begins a new text at a place on the page. Versions are counted on from `version`.
-    pub fn new(page: PageId, target: TextTarget, base: Attributes, shape: Shape, version: u64) -> Self {
+    pub fn new(page: PageId, target: T, base: Attributes, shape: Shape, version: u64) -> Self {
         Self {
             page,
             target,
@@ -172,16 +231,6 @@ impl Typing {
 
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
-    }
-
-    /// Origin in the coordinate system of the last layout. Movement since then is applied to the entire frame.
-    pub fn layout_origin(&self) -> Point {
-        let start = match (&self.original, &self.target) {
-            (Some(text), _) if !text.lines.is_empty() => text.lines[0].origin,
-            (_, TextTarget::New { at }) => *at,
-            _ => Point::default(),
-        };
-        Point::new(start.x + self.lines_offset.x, start.y + self.lines_offset.y)
     }
 
     pub fn shape(&self) -> Shape {
@@ -223,16 +272,13 @@ impl Typing {
         self.unsent = true;
     }
 
-    /// The next version for the document, if there is one.
-    pub fn take_request(&mut self) -> Option<(TextEdit, u64)> {
+    pub fn next_version(&mut self) -> Option<u64> {
         if !std::mem::take(&mut self.unsent) {
             return None;
         }
         self.version += 1;
         self.carets.push_back((self.version, self.caret, self.anchor));
-        let edit =
-            TextEdit { page: self.page, target: self.target.clone(), chars: self.chars.clone(), shape: self.shape };
-        Some((edit, self.version))
+        Some(self.version)
     }
 
     /// Takes over the positions of a version that is on the page now.

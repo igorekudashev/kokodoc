@@ -122,15 +122,22 @@ impl Lists {
 }
 
 struct Running {
+    window: u64,
+    doc: u64,
     id: TileId,
     cookie: Arc<Cookie>,
 }
 
+struct View {
+    window: u64,
+    shared: Arc<Shared>,
+    wanted: VecDeque<TileId>,
+}
+
 #[derive(Default)]
 struct State {
-    /// The document whose pages are on screen.
-    shared: Option<Arc<Shared>>,
-    wanted: VecDeque<TileId>,
+    /// One visible document per window. Take turns even when one view is scrolling continuously.
+    views: VecDeque<View>,
     running: Vec<Running>,
     lists: HashMap<u64, Lists>,
     results: Vec<Tile>,
@@ -146,7 +153,7 @@ struct Queue {
     state: Mutex<State>,
     changed: Condvar,
     threads: usize,
-    wake: Box<dyn Fn() + Send + Sync>,
+    wake: Box<dyn Fn(&Shared) + Send + Sync>,
 }
 
 /// The worker threads, shared by all open documents.
@@ -158,6 +165,15 @@ pub struct Renderer {
 impl Renderer {
     /// `wake` is called from worker threads when there is something new to show.
     pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::start(move |_| wake())
+    }
+
+    /// Wake only the window that currently owns the document.
+    pub fn for_windows() -> Self {
+        Self::start(Shared::wake)
+    }
+
+    fn start(wake: impl Fn(&Shared) + Send + Sync + 'static) -> Self {
         kokodoc_mupdf::set_store_limit(limits().store);
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         // Leave room for the interface and the document thread.
@@ -190,18 +206,41 @@ impl Renderer {
 
     /// Replaces the list of wanted pictures, most important first.
     pub fn set_wanted(&self, shared: &Arc<Shared>, tiles: Vec<TileId>) {
+        self.set_wanted_in(0, shared, tiles);
+    }
+
+    /// A tab may have moved. Keep jobs that are still useful and route them to the new window.
+    pub fn set_wanted_in(&self, window: u64, shared: &Arc<Shared>, tiles: Vec<TileId>) {
         let mut state = self.queue.state.lock();
+        state.views.retain(|v| v.window != window && v.shared.id != shared.id);
         let ids: HashSet<TileId> = tiles.iter().copied().collect();
-        for running in &state.running {
-            if !ids.contains(&running.id) {
+        let mut busy = HashSet::new();
+        for running in &mut state.running {
+            if running.doc == shared.id && ids.contains(&running.id) && !running.cookie.is_cancelled() {
+                running.window = window;
+                busy.insert(running.id);
+            } else if running.window == window || running.doc == shared.id {
                 running.cookie.cancel();
             }
         }
-        let busy: HashSet<TileId> = state.running.iter().filter(|r| !r.cookie.is_cancelled()).map(|r| r.id).collect();
-        state.wanted = tiles.into_iter().filter(|id| !busy.contains(id)).collect();
-        state.shared = Some(shared.clone());
+        let wanted: VecDeque<_> = tiles.into_iter().filter(|id| !busy.contains(id)).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        state.views.push_back(View { window, shared: shared.clone(), wanted });
         drop(state);
         self.queue.changed.notify_all();
+    }
+
+    /// The window was closed or now shows the start page.
+    pub fn clear_window(&self, window: u64) {
+        let mut state = self.queue.state.lock();
+        state.views.retain(|v| v.window != window);
+        for running in &state.running {
+            if running.window == window {
+                running.cookie.cancel();
+            }
+        }
     }
 
     /// Pictures finished since the last call.
@@ -217,7 +256,7 @@ impl Renderer {
     /// Nothing is being drawn and nothing is waiting.
     pub fn is_idle(&self) -> bool {
         let state = self.queue.state.lock();
-        state.wanted.is_empty() && state.running.is_empty()
+        state.views.is_empty() && state.running.is_empty()
     }
 
     /// Runs a task when no drawing is needed. Tasks have to be short (a few pages): while they run, the
@@ -253,10 +292,9 @@ impl Renderer {
     pub fn forget_document(&self, doc: u64) {
         let mut state = self.queue.state.lock();
         state.lists.remove(&doc);
-        if state.shared.as_ref().is_some_and(|s| s.id == doc) {
-            state.shared = None;
-            state.wanted.clear();
-            for running in &state.running {
+        state.views.retain(|v| v.shared.id != doc);
+        for running in &state.running {
+            if running.doc == doc {
                 running.cookie.cancel();
             }
         }
@@ -279,54 +317,67 @@ fn background_threads(threads: usize) -> usize {
 }
 
 enum Work {
-    Draw(Arc<DisplayList>, TileId, Arc<Cookie>),
+    Draw(Arc<Shared>, Arc<DisplayList>, TileId, Arc<Cookie>),
     Interpret(Arc<Shared>, PageKey),
     Background(Box<dyn FnOnce() + Send>),
 }
 
 /// Takes the most important job that can be done right now.
 fn pick(state: &mut State, threads: usize) -> Option<Work> {
-    if let Some(shared) = state.shared.clone() {
-        let lists = state.lists.entry(shared.id).or_default();
-        let mut building = 0;
-        let mut i = 0;
-        while i < state.wanted.len() {
-            let id = state.wanted[i];
-            match lists.map.get(&id.page) {
-                Some(ListState::Ready(list)) => {
-                    // Several threads decoding the same large picture would only waste time and memory.
-                    let shares_images = PageWeight::of(list.stats()) == PageWeight::Images;
-                    if shares_images && state.running.iter().any(|r| r.id.page == id.page) {
-                        i += 1;
-                        continue;
-                    }
-                    let list = list.clone();
-                    lists.touch(id.page);
-                    state.wanted.remove(i);
-                    let cookie = Arc::new(Cookie::default());
-                    state.running.push(Running { id, cookie: cookie.clone() });
-                    return Some(Work::Draw(list, id, cookie));
-                }
-                Some(ListState::Building) => {
-                    building += 1;
-                    i += 1;
-                }
-                Some(ListState::Failed) => {
-                    state.wanted.remove(i);
-                }
-                // Keep one thread free for drawing finished pages while others are interpreted.
-                None if building < threads => {
-                    lists.map.insert(id.page, ListState::Building);
-                    return Some(Work::Interpret(shared, id.page));
-                }
-                None => i += 1,
-            }
+    for _ in 0..state.views.len() {
+        let mut view = state.views.pop_front()?;
+        let work = pick_tile(state, &mut view, threads);
+        if !view.wanted.is_empty() {
+            state.views.push_back(view);
+        }
+        if work.is_some() {
+            return work;
         }
     }
     if state.background_running < background_threads(threads) {
         let task = state.background.pop_front()?;
         state.background_running += 1;
         return Some(Work::Background(task));
+    }
+    None
+}
+
+fn pick_tile(state: &mut State, view: &mut View, threads: usize) -> Option<Work> {
+    let shared = &view.shared;
+    let lists = state.lists.entry(shared.id).or_default();
+    let mut building = 0;
+    let mut i = 0;
+    while i < view.wanted.len() {
+        let id = view.wanted[i];
+        match lists.map.get(&id.page) {
+            Some(ListState::Ready(list)) => {
+                // Several threads decoding the same large picture would only waste time and memory.
+                let shares_images = PageWeight::of(list.stats()) == PageWeight::Images;
+                if shares_images && state.running.iter().any(|r| r.id.page == id.page) {
+                    i += 1;
+                    continue;
+                }
+                let list = list.clone();
+                lists.touch(id.page);
+                view.wanted.remove(i);
+                let cookie = Arc::new(Cookie::default());
+                state.running.push(Running { window: view.window, doc: shared.id, id, cookie: cookie.clone() });
+                return Some(Work::Draw(shared.clone(), list, id, cookie));
+            }
+            Some(ListState::Building) => {
+                building += 1;
+                i += 1;
+            }
+            Some(ListState::Failed) => {
+                view.wanted.remove(i);
+            }
+            // Keep one thread free for drawing finished pages while others are interpreted.
+            None if building < threads => {
+                lists.map.insert(id.page, ListState::Building);
+                return Some(Work::Interpret(shared.clone(), id.page));
+            }
+            None => i += 1,
+        }
     }
     None
 }
@@ -343,7 +394,7 @@ fn worker(queue: &Queue) {
         };
         drop(state);
         match work {
-            Work::Draw(list, id, cookie) => {
+            Work::Draw(shared, list, id, cookie) => {
                 let mut rgba = vec![0u8; id.width as usize * id.height as usize * 4];
                 let matrix = Matrix::scale(id.scale(), id.scale());
                 let (width, height) = (id.width as usize, id.height as usize);
@@ -358,7 +409,7 @@ fn worker(queue: &Queue) {
                     state.results.push(Tile { id, rgba, stats: *list.stats() });
                 }
                 drop(state);
-                (queue.wake)();
+                (queue.wake)(&shared);
                 // Another tile of the same page may have waited for this one.
                 queue.changed.notify_all();
             }
@@ -377,7 +428,7 @@ fn worker(queue: &Queue) {
                     // also has the last word about pages that cannot be read.
                     _ => shared.send(Command::List(page)),
                 }
-                (queue.wake)();
+                (queue.wake)(&shared);
                 queue.changed.notify_all();
             }
             Work::Background(task) => {

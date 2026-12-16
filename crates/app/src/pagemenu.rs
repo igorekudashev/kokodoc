@@ -11,6 +11,7 @@ use crate::theme::{self, icon};
 /// What the pointer was on when the button was pressed.
 #[derive(Clone, Debug, Default)]
 pub struct Under {
+    pub diagram: bool,
     /// The page and the place on it; nothing between the pages.
     pub place: Option<(PageId, Point)>,
     pub link: Option<PageLink>,
@@ -83,6 +84,9 @@ pub fn show(ui: &mut Ui, under: &Under, marked: bool, page_number: Option<usize>
     item(ui, icon::PASTE, "Вставить из буфера здесь", "", true, UiCommand::Paste(Some((page, at))));
     ui.separator();
     ui.label(RichText::new(format!("Страница {number}")).color(theme::weak(ui)));
+    if under.diagram {
+        return chosen;
+    }
     let whole = |command: UiCommand| UiCommand::OnPage(page, Box::new(command));
     item(ui, icon::ROTATE, "Повернуть вправо", "", true, whole(UiCommand::RotatePages(1)));
     item(ui, icon::EXTRACT, "Сохранить в новый файл…", "", true, whole(UiCommand::ExtractPages));

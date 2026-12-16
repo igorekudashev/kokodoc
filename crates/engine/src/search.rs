@@ -187,6 +187,7 @@ impl TextIndex {
     }
 }
 
+type DiagramMarks = Mutex<HashMap<PageKey, Arc<Vec<Vec<Quad>>>>>;
 /// A running or finished search.
 pub struct Search {
     pub query: Query,
@@ -203,6 +204,9 @@ pub struct Search {
     /// Results by page index.
     hits: Mutex<BTreeMap<usize, Vec<Hit>>>,
     last_wake: Mutex<Instant>,
+    /// A diagram may have hundreds of thousands of characters on one page. Compute all
+    /// hit rectangles once on a worker and share them with the view.
+    diagram_marks: Option<DiagramMarks>,
 }
 
 /// Pages per task: about ten milliseconds of work.
@@ -233,6 +237,13 @@ impl Progress {
 }
 
 impl Search {
+    pub fn locations(&self, key: PageKey, text: &PageText) -> Arc<Vec<Vec<Quad>>> {
+        match &self.diagram_marks {
+            Some(marks) => marks.lock().get(&key).cloned().unwrap_or_default(),
+            None => Arc::new(self.query.locate(text)),
+        }
+    }
+
     pub fn hit_count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
@@ -412,9 +423,28 @@ impl Session {
             stopped: AtomicBool::new(false),
             hits: Mutex::default(),
             last_wake: Mutex::new(Instant::now()),
+            diagram_marks: shared.diagrams.as_ref().map(|_| Mutex::default()),
             changed: changed.iter().copied().collect(),
             pages,
         });
+        if let Some(diagrams) = &shared.diagrams {
+            for (page, entry) in search.pages.entries.iter().enumerate() {
+                let scene = diagrams.scene(entry.key);
+                let (shared, task) = (shared.clone(), search.clone());
+                self.shared().renderer().spawn_background(move || {
+                    if let Some(scene) = scene.filter(|_| !task.stopped.load(Ordering::Relaxed)) {
+                        let details = scene.details();
+                        let text = flatten(&details.text).0.into_iter().collect::<String>();
+                        let key = task.pages.entries[page].key;
+                        let marks = Arc::new(task.query.locate(&details.text));
+                        task.diagram_marks.as_ref().unwrap().lock().insert(key, marks);
+                        task.examine(page, &text);
+                    }
+                    task.finish_pages(&shared, std::iter::once(page));
+                });
+            }
+            return search;
+        }
         search.clone().read_changed(shared, changed);
         for _ in 0..shared.reading_threads() {
             let (search, shared) = (search.clone(), shared.clone());

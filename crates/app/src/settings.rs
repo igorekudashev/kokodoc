@@ -22,6 +22,10 @@ pub struct Settings {
     file: Option<PathBuf>,
     pub recent: Vec<PathBuf>,
     pub panel: Option<Panel>,
+    /// No explicit preference yet: follow Windows.
+    pub dark: Option<bool>,
+    /// Display brightness in percent, only used in dark mode.
+    pub paper: u8,
     /// Window size and whether it was maximised.
     pub window: Option<(f32, f32)>,
     pub maximized: bool,
@@ -29,7 +33,15 @@ pub struct Settings {
 
 impl Settings {
     pub fn in_memory() -> Self {
-        Self { file: None, recent: Vec::new(), panel: Some(Panel::Pages), window: None, maximized: false }
+        Self {
+            file: None,
+            recent: Vec::new(),
+            panel: Some(Panel::Pages),
+            window: None,
+            maximized: false,
+            dark: None,
+            paper: 80,
+        }
     }
 
     pub fn load() -> Self {
@@ -49,6 +61,13 @@ impl Settings {
                 ("panel", "contents") => self.panel = Some(Panel::Contents),
                 ("panel", "files") => self.panel = Some(Panel::Files),
                 ("panel", "none") => self.panel = None,
+                ("theme", "light") => self.dark = Some(false),
+                ("theme", "dark") => self.dark = Some(true),
+                ("paper", value) => {
+                    if let Ok(value) = value.parse::<u8>() {
+                        self.paper = value.clamp(50, 100);
+                    }
+                }
                 ("maximized", value) => self.maximized = value == "true",
                 ("window", size) => {
                     let parts: Vec<f32> = size.split('x').filter_map(|v| v.parse().ok()).collect();
@@ -70,6 +89,10 @@ impl Settings {
             None => "none",
         };
         let mut out = format!("panel={panel}\r\nmaximized={}\r\n", self.maximized);
+        if let Some(dark) = self.dark {
+            out += if dark { "theme=dark\r\n" } else { "theme=light\r\n" };
+        }
+        out += &format!("paper={}\r\n", self.paper);
         if let Some((w, h)) = self.window {
             out += &format!("window={w:.0}x{h:.0}\r\n");
         }
@@ -106,6 +129,8 @@ mod tests {
         settings.remember(Path::new(r"D:\b.pdf"));
         settings.remember(Path::new(r"C:\Документы\отчёт = итог.pdf"));
         settings.panel = None;
+        settings.dark = Some(true);
+        settings.paper = 67;
         settings.window = Some((1200.0, 800.0));
         let mut read = Settings::in_memory();
         read.parse(&settings.print());

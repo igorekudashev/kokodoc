@@ -85,6 +85,8 @@ pub struct Layers {
 /// Something on a page, counted as in [`crate::session::Session::page_objects`] for the original page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Thing {
+    Diagram(u32),
+    DiagramLabel(u32),
     NewText,
     Text(usize),
     SelectedLines,

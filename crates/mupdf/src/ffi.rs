@@ -287,6 +287,38 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn kk_has_changes(ctx: Ctx, doc: Doc, disk: *const kk_disk_state, out: *mut c_int) -> c_int;
 
+    // kk_drawing.c
+    pub fn kk_drawing_new(ctx: Ctx, list: *mut List, dev: *mut *mut c_void) -> c_int;
+    pub fn kk_drawing_path(
+        ctx: Ctx,
+        dev: *mut c_void,
+        points: *const Point,
+        len: usize,
+        fill: u32,
+        line: u32,
+        width: f32,
+        dashed: c_int,
+    ) -> c_int;
+    pub fn kk_drawing_text(
+        ctx: Ctx,
+        dev: *mut c_void,
+        font: *mut fz_font,
+        matrix: *const Matrix,
+        color: u32,
+        glyphs: *const crate::PositionedGlyph,
+        len: usize,
+    ) -> c_int;
+    pub fn kk_drawing_image(
+        ctx: Ctx,
+        dev: *mut c_void,
+        matrix: *const Matrix,
+        data: *const u8,
+        len: usize,
+        size: *mut u32,
+    ) -> c_int;
+    pub fn kk_drawing_close(ctx: Ctx, dev: *mut c_void) -> c_int;
+    pub fn kk_drawing_drop(ctx: Ctx, dev: *mut c_void);
+
     // kk_render.c
     pub fn kk_count_pages(ctx: Ctx, doc: Doc, out: *mut c_int) -> c_int;
     pub fn kk_page_infos(ctx: Ctx, doc: Doc, first: c_int, count: c_int, out: *mut kk_page_info) -> c_int;

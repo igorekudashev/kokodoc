@@ -139,7 +139,10 @@ impl Thumbnails {
         cache: &mut TileCache,
         commands: &mut Vec<UiCommand>,
     ) -> (Vec<TileId>, Option<usize>) {
-        self.tools(ui, view, commands);
+        let diagram = view.session.is_diagram();
+        if !diagram {
+            self.tools(ui, view, commands);
+        }
         let area = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(area, Sense::click_and_drag());
         let pages: &Arc<PageTable> = &view.status.pages;
@@ -180,13 +183,17 @@ impl Thumbnails {
             let missing = self.page(ui, view, cache, page, area, cell, hovered == Some(page));
             wanted.extend(missing);
         }
-        self.drag(ui, &response, &grid, pages, commands);
+        if !diagram {
+            self.drag(ui, &response, &grid, pages, commands);
+        }
         if let Some(at) = view.files_at.filter(|at| area.contains(*at)) {
             ui.painter_at(area).rect_filled(grid.gap_at(at).1, 1.5, ACCENT);
         }
         let label = self.y.is_dragged().then(|| format!("{}", first * columns + 1));
         self.y.bar(ui, response.id.with("bar"), area, height, true, label);
-        response.context_menu(|ui| self.menu(ui, view, commands));
+        if !diagram {
+            response.context_menu(|ui| self.menu(ui, view, commands));
+        }
         (wanted, clicked)
     }
 

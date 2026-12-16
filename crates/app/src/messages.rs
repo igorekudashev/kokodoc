@@ -29,6 +29,7 @@ pub fn file_size(bytes: u64) -> String {
 /// Name of a step in the history: "Отменить: …".
 pub fn step(action: Action) -> &'static str {
     match action {
+        Action::Diagram => "изменение схемы",
         Action::DeletePages => "удаление страниц",
         Action::MovePages => "перемещение страниц",
         Action::RotatePages => "поворот страниц",
@@ -59,6 +60,7 @@ pub fn progress(action: Action) -> &'static str {
 /// What has not worked.
 pub fn failure(action: Action) -> &'static str {
     match action {
+        Action::Diagram => "Схема не изменена",
         Action::DeletePages => "Страницы не удалены",
         Action::MovePages => "Страницы не перемещены",
         Action::RotatePages => "Страницы не повёрнуты",
@@ -102,6 +104,13 @@ pub fn explain(reason: &str) -> String {
         return text.to_owned();
     }
     let known = [
+        ("invalid Visio diagram", "Не удалось прочитать схему VSDX. Проверьте формат и целостность файла."),
+        ("invalid Visio shape edit", "Не удалось изменить фигуру."),
+        ("Visio part too large", "Объём распакованных данных VSDX слишком велик."),
+        ("expected a .vsdx file", "Выберите файл с расширением .vsdx."),
+        ("unsupported Visio picture", "Для схемы выберите картинку PNG, JPEG, BMP или GIF."),
+        ("unsupported Visio operation", "Для схемы это действие недоступно."),
+        ("cannot write Visio archive", "Не удалось записать файл VSDX."),
         ("internal error", "Внутренняя ошибка программы. Повторите действие; если не поможет, сохраните документ."),
         ("changed by another program", "Файл изменила другая программа. Сохраните документ под новым именем."),
         ("saving was cancelled", "Сохранение отменено."),

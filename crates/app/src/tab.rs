@@ -33,6 +33,7 @@ pub struct Finder {
 
 pub struct Tab {
     pub session: Session,
+    pub(crate) diagram: Option<Box<crate::diagram::DiagramEdit>>,
     pub view: PageView,
     pub thumbnails: Thumbnails,
     pub contents: Contents,
@@ -58,14 +59,16 @@ pub struct Tab {
 
 impl Tab {
     pub fn new(session: Session, panel: Option<Panel>) -> Self {
+        let diagram = session.is_diagram();
         Self {
+            diagram: diagram.then(Box::default),
+            view: PageView::for_document(diagram),
             session,
-            view: PageView::default(),
             thumbnails: Thumbnails::default(),
             contents: Contents::default(),
             finder: Finder::default(),
             edit: EditMode::default(),
-            panel,
+            panel: if diagram && panel == Some(Panel::Files) { Some(Panel::Pages) } else { panel },
             password: String::new(),
             page_field: None,
             pages_active: false,
@@ -85,16 +88,25 @@ impl Tab {
 
     pub fn title(&self, status: &Status) -> String {
         let name = self.name(status);
-        if status.modified { format!("{name} •") } else { name }
+        if status.modified || self.diagram.as_ref().is_some_and(|d| d.has_changes()) {
+            format!("{name} •")
+        } else {
+            name
+        }
     }
 
     /// A text or a form field has been changed, but the document does not know it yet.
     pub fn has_typed(&self) -> bool {
-        self.edit.has_changes() || self.view.fields.has_changes()
+        self.edit.has_changes()
+            || self.view.fields.has_changes()
+            || self.diagram.as_ref().is_some_and(|d| d.has_changes())
     }
 
     /// Gives what was typed so far to the document.
     pub fn finish_typing(&mut self) {
+        if let Some(d) = &mut self.diagram {
+            d.finish(&self.session);
+        }
         self.edit.finish(&self.session);
         self.view.fields.finish(&self.session);
     }
@@ -110,7 +122,8 @@ impl Tab {
     pub fn suggestion(&self, status: &Status, suffix: &str) -> PathBuf {
         let path = status.path.clone().unwrap_or_else(|| PathBuf::from(&self.suggested_name));
         let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        path.with_file_name(format!("{stem}{suffix}.pdf"))
+        let ext = if self.diagram.is_some() { "vsdx" } else { "pdf" };
+        path.with_file_name(format!("{stem}{suffix}.{ext}"))
     }
 
     /// Adapts selection, search and scroll position when the list of pages has changed.
@@ -289,7 +302,7 @@ impl Tab {
             return;
         };
         let Some(details) = self.session.page_details(key) else { return };
-        let quads = search.query.locate(&details.text);
+        let quads = search.locations(key, &details.text);
         self.finder.reveal = false;
         if let Some(quad) = quads.get(place.number).and_then(|q| q.first()) {
             self.view.reveal(place.page, &quad.bounds());
@@ -311,13 +324,22 @@ impl Finder {
         }
         let Some(details) = session.page_details(key) else { return Vec::new() };
         let mut marks = Vec::new();
-        for (number, quads) in search.query.locate(&details.text).into_iter().enumerate() {
+        let cached = session.is_diagram().then(|| search.locations(key, &details.text));
+        let located;
+        let locations = match &cached {
+            Some(quads) => quads.as_slice(),
+            None => {
+                located = search.query.locate(&details.text);
+                located.as_slice()
+            }
+        };
+        for (number, quads) in locations.iter().enumerate() {
             let color = if self.current == Some(Place { page, number }) {
                 Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x00, 130)
             } else {
                 Color32::from_rgba_unmultiplied(0xFF, 0xD6, 0x00, 100)
             };
-            marks.extend(quads.into_iter().map(|q| (q, color)));
+            marks.extend(quads.iter().map(|&q| (q, color)));
         }
         marks
     }

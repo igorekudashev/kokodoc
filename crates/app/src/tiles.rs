@@ -104,11 +104,14 @@ pub struct TileCache {
     arrived: VecDeque<Tile>,
     bytes: usize,
     frame: u64,
+    /// A neutral multiplier applied by the GPU. Textures always keep their original colours.
+    pub(crate) paper: Color32,
 }
 
 impl TileCache {
     /// Takes finished pictures from the renderer. Call once per frame.
-    pub fn begin_frame(&mut self, ctx: &egui::Context, renderer: &Renderer) {
+    pub fn begin_frame(&mut self, ctx: &egui::Context, renderer: &Renderer, brightness: u8) {
+        self.paper = crate::theme::paper(ctx, brightness);
         self.frame += 1;
         self.arrived.extend(renderer.take_results());
         let mut uploaded = 0;
@@ -189,11 +192,25 @@ impl TileCache {
         }
     }
 
+    /// A preview belongs only to the layered picture. Undo may reuse the same page key
+    /// for the whole page, which already includes the original connectors.
+    pub fn shows_lift(&self, page: PageId, lift: Lift) -> bool {
+        self.complete
+            .get(&(page, Spot::Main))
+            .and_then(|e| e.layers)
+            .is_some_and(|l| l.original == lift.original && l.thing == lift.thing)
+    }
+
     /// The version of a page that is shown while the present one is not ready.
     fn stand_in(&self, page: &PageEntry, spot: Spot) -> Option<&PageEntry> {
         let old = self.complete.get(&(page.id, spot))?;
         let same_size = old.width == page.width && old.height == page.height;
-        (old.key != page.key && same_size && self.has_pictures(old)).then_some(old)
+        // A label preview keeps the document key. Its previous complete layers are
+        // still needed until the replacement glyphs arrive on the graphics card.
+        let changed = old.key != page.key
+            || (old.layers.map(|l| l.above) != page.layers.map(|l| l.above)
+                && [old, page].iter().any(|e| matches!(e.layers.map(|l| l.thing), Some(Thing::DiagramLabel(_)))));
+        (changed && same_size && self.has_pictures(old)).then_some(old)
     }
 
     /// All pictures that belong to a sheet, including those of another page that looks the same there.
@@ -333,7 +350,7 @@ impl TileCache {
             match ids.iter().rposition(covers_page) {
                 Some(at) => drop(ids.drain(..at)),
                 None if is_sharp => {}
-                None => drop(painter.rect_filled(rect, 0.0, Color32::WHITE)),
+                None => drop(painter.rect_filled(rect, 0.0, self.paper)),
             }
             ids.into_iter().for_each(|id| self.paint_tile(painter, id, page.width, rect, &Matrix::IDENTITY));
         }
@@ -358,7 +375,7 @@ impl TileCache {
             let area = area.translate(vec2(whole(moved.e), whole(moved.f)));
             if area.intersects(painter.clip_rect()) {
                 cached.last_used = self.frame;
-                painter.image(cached.texture.id(), area, uv, Color32::WHITE);
+                painter.image(cached.texture.id(), area, uv, self.paper);
             }
             return;
         }
@@ -368,7 +385,7 @@ impl TileCache {
         let corners = corners.into_iter().chain([(area.left_bottom(), uv.left_bottom()), (area.max, uv.max)]);
         mesh.vertices.extend(corners.map(|(at, uv)| {
             let at = moved.apply(Point::new((at.x - rect.min.x) / zoom, (at.y - rect.min.y) / zoom));
-            Vertex { pos: rect.min + vec2(at.x, at.y) * zoom, uv, color: Color32::WHITE }
+            Vertex { pos: rect.min + vec2(at.x, at.y) * zoom, uv, color: self.paper }
         }));
         mesh.indices.extend([0, 1, 2, 2, 1, 3]);
         painter.add(Shape::mesh(mesh));
@@ -389,5 +406,32 @@ impl TileCache {
 
     pub fn memory(&self) -> usize {
         self.bytes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kokodoc_engine::{pages::Layers, pdf::PageInfo};
+
+    #[test]
+    fn undo_does_not_repeat_a_connector_preview_on_the_original_page() {
+        let mut cache = TileCache::default();
+        let original = PageEntry::new(&PageInfo::default());
+        let lift = Lift { original: original.key, thing: Thing::Diagram(42), place: Matrix::translate(10., 4.) };
+        let mut moving = original;
+        moving.layers = Some(Layers {
+            below: PageKey::new(),
+            above: PageKey::new(),
+            original: original.key,
+            hole: Area::EMPTY,
+            area: Area::EMPTY,
+            thing: lift.thing,
+            place: Matrix::IDENTITY,
+        });
+        cache.is_complete(&moving, Spot::Main);
+        assert!(cache.shows_lift(original.id, lift));
+        cache.is_complete(&original, Spot::Main);
+        assert!(!cache.shows_lift(original.id, lift));
     }
 }

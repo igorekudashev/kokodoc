@@ -65,7 +65,7 @@ impl Batch {
 }
 
 impl Session {
-    /// Calls `work` for every page of a range, in any order and from several threads, then `done` once.
+    /// Calls `work` for PDF pages, in any order and from several threads, then `done` once.
     pub fn for_pages(
         &self,
         range: Range<usize>,
@@ -75,7 +75,7 @@ impl Session {
         let shared = self.shared();
         let pages = shared.status().pages;
         let range = range.start.min(pages.len())..range.end.min(pages.len());
-        if range.is_empty() {
+        if range.is_empty() || self.is_diagram() {
             return done();
         }
         let batch = Arc::new(Batch {
@@ -104,6 +104,29 @@ impl Session {
     ) {
         let count = self.status().pages.len();
         let range = first.0..(last.0 + 1).min(count);
+        if self.is_diagram() {
+            let status = self.status();
+            let pages = range
+                .filter_map(|page| Some((page, self.page_details(status.pages.entries[page].key)?)))
+                .collect::<Vec<_>>();
+            self.shared().renderer().spawn_background(move || {
+                let mut out = String::new();
+                for (page, d) in pages {
+                    let start = if page == first.0 { first.1 } else { 0 };
+                    let end = if page == last.0 { last.1 } else { usize::MAX };
+                    for line in &d.text.lines {
+                        let (a, b) = (line.first.max(start), (line.first + line.count).min(end));
+                        if a < b {
+                            out.extend(d.text.chars[a..b].iter().map(|c| c.c));
+                            out.push_str("\r\n");
+                        }
+                    }
+                }
+                out.truncate(out.trim_end_matches("\r\n").len());
+                done(out);
+            });
+            return;
+        }
         let parts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![String::new(); range.len()]));
         let collected = parts.clone();
         self.for_pages(

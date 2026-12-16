@@ -43,6 +43,7 @@ pub enum Phase {
 /// What the user asked for; the interface has the words for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
+    Diagram,
     DeletePages,
     MovePages,
     RotatePages,
@@ -163,6 +164,10 @@ type Task = Box<dyn FnOnce(&Document, &PageTable) + Send>;
 type PageTask = Box<dyn FnOnce(Option<(&Document, usize)>, &dyn Fn(usize) -> Option<PageId>) + Send>;
 
 pub(crate) enum Command {
+    Diagram(PageId, Box<crate::vsdx::Change>),
+    Lift(Option<(PageId, u32)>),
+    PreviewLabel(PageId, u32, String, u64),
+    Barrier(Box<dyn FnOnce() + Send>),
     Password(String),
     /// Build the display list of a page with unsaved changes.
     List(PageKey),
@@ -193,6 +198,9 @@ impl Command {
     /// What to call the command when something goes wrong.
     pub fn action(&self) -> Option<Action> {
         Some(match self {
+            Self::Diagram(_, change) => change.action(),
+            Self::PreviewLabel(..) => Action::EditText,
+            Self::Lift(_) | Self::Barrier(_) => return None,
             Self::Edit(edit) => edit.action(),
             Self::Draft(DraftEdit::Text(_), _) | Self::ChangeText(_) | Self::FinishDraft(_) => Action::EditText,
             Self::Draft(DraftEdit::Picture { .. }, _) => Action::ChangePicture,
@@ -209,6 +217,7 @@ impl Command {
 }
 
 pub struct Shared {
+    pub(crate) diagrams: Option<Box<crate::vsdx::Diagrams>>,
     pub id: u64,
     pub readers: Readers,
     renderer: Renderer,
@@ -242,7 +251,14 @@ impl Shared {
     }
 
     pub fn status(&self) -> Status {
-        self.status.lock().clone()
+        // A worker publishes the changed status before lowering the pending count.
+        // Check the count first so a Save or Close immediately after an edit cannot miss both.
+        let pending = self.diagrams.as_ref().is_some_and(|d| d.pending());
+        let mut status = self.status.lock().clone();
+        if pending {
+            status.modified = true;
+        }
+        status
     }
 
     pub fn renderer(&self) -> &Renderer {
@@ -415,7 +431,9 @@ impl Session {
     ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let (commands, receiver) = channel();
+        let diagram = path.as_deref().is_some_and(crate::vsdx::is_vsdx);
         let shared = Arc::new(Shared {
+            diagrams: diagram.then(Box::default),
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             readers: Readers::default(),
             renderer: renderer.clone(),
@@ -452,7 +470,10 @@ impl Session {
         std::thread::Builder::new()
             .name("document".into())
             .stack_size(16 << 20)
-            .spawn(move || Actor::run(actor, &receiver, path, files))
+            .spawn(move || match path {
+                Some(path) if diagram => crate::vsdx::run(actor, &receiver, path),
+                path => Actor::run(actor, &receiver, path, files),
+            })
             .expect("cannot start a thread");
         Self { shared }
     }
@@ -510,6 +531,10 @@ impl Session {
 
     /// Draws a picture on a page, in the middle or at a place given in points from the upper left corner.
     pub fn add_picture(&self, page: PageId, source: PictureSource, at: Option<Point>) {
+        if self.is_diagram() {
+            let at = at.unwrap_or(Point::new(100., 100.));
+            return self.change_diagram(page, crate::vsdx::Change::Picture { replace: None, source, at });
+        }
         self.change_picture(page, PictureEdit::Add { source, at });
     }
 
@@ -617,11 +642,14 @@ impl Session {
     /// Calls `done` when everything that was asked for until now has been carried out, except for work that goes
     /// on in the background: see [`Status::busy`] and [`Status::printing`].
     pub fn when_done(&self, done: impl FnOnce() + Send + 'static) {
-        self.shared.read_document(move |_, _| done());
+        self.shared.send(Command::Barrier(Box::new(done)));
     }
 
     /// Pictures and texts of a page that can be edited; `None` while they are being loaded.
     pub fn page_objects(&self, page: PageKey, grouping: Grouping) -> Option<Arc<PageObjects>> {
+        if self.is_diagram() {
+            return None;
+        }
         let mut objects = self.shared.objects.lock();
         match objects.get(&(page, grouping)) {
             Some(Objects::Ready(o)) => return Some(o.clone()),
@@ -650,6 +678,9 @@ impl Session {
 
     /// Text, links and more of a page; `None` while they are being loaded.
     pub fn page_details(&self, page: PageKey) -> Option<Arc<PageDetails>> {
+        if let Some(diagrams) = &self.shared.diagrams {
+            return diagrams.scene(page).map(|scene| scene.details());
+        }
         let mut details = self.shared.details.lock();
         match details.get(&page) {
             Some(Details::Ready(d)) => return Some(d.clone()),

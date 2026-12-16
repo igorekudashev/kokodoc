@@ -8,6 +8,7 @@ use kokodoc_engine::session::PageLink;
 /// Page commands concern the pages chosen in the side panel, or the page on screen if none are chosen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiCommand {
+    NewTab,
     Open,
     /// Make a new document out of several files.
     Join,

@@ -112,7 +112,7 @@ impl EditMode {
                 change = Some(make(!on));
             }
         }
-        if let Some(color) = color_menu(ui, attributes.color) {
+        if let Some(color) = color_menu(ui, attributes.color, "Цвет текста") {
             change = Some(StyleChange::Color(color));
         }
         if let Some(change) = change {
@@ -246,7 +246,7 @@ const COLORS: [[u8; 3]; 16] = [
     [200, 40, 130],
 ];
 
-fn color_menu(ui: &mut Ui, current: [u8; 3]) -> Option<[u8; 3]> {
+pub(crate) fn color_menu(ui: &mut Ui, current: [u8; 3], hint: &str) -> Option<[u8; 3]> {
     let mut chosen = None;
     let (response, _) = lasting_menu(Button::new("").min_size(vec2(30.0, 28.0))).ui(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -281,7 +281,7 @@ fn color_menu(ui: &mut Ui, current: [u8; 3]) -> Option<[u8; 3]> {
         Stroke::new(1.0, Color32::GRAY),
         StrokeKind::Outside,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Цвет текста"));
-    response.on_hover_text("Цвет текста");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    response.on_hover_text(hint);
     chosen
 }

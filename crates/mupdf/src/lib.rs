@@ -8,6 +8,7 @@
 
 mod basefonts;
 mod document;
+mod drawing;
 pub mod ffi;
 mod font;
 mod geometry;
@@ -22,6 +23,7 @@ pub use document::{
     Changes, Char, Cookie, DisplayList, DocInfo, Document, Encryption, ImageInfo, LIST_ANNOTS, LIST_WIDGETS, Link,
     ListStats, Operation, OutlineItem, PageInfo, PageText, SaveOptions, SaveProgress, TextLine, encode_jpeg,
 };
+pub use drawing::{Drawing, PositionedGlyph};
 pub use font::{Font, FontFile, FontFileInfo, FontInfo, Glyph};
 pub use geometry::{Matrix, Point, Quad, Rect};
 pub use object::{Kind, Obj};

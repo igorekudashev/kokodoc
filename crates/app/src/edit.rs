@@ -4,7 +4,7 @@
 //! Everything the user does is sent to the document as a draft and drawn from the page itself, so what is on
 //! the screen is always what will be saved.
 
-mod bar;
+pub(crate) mod bar;
 mod rows;
 
 use std::sync::Arc;
@@ -341,81 +341,14 @@ impl EditMode {
         if ui.memory(|m| m.focused().is_some()) || self.keys_taken {
             return;
         }
-        if self.typing.is_some() {
-            self.type_keys(ui, session);
+        if let Some(typing) = &mut self.typing {
+            if type_keys(ui, typing, &mut self.caret_since) {
+                self.finish(session);
+            }
         } else if self.picture.is_some() {
             self.picture_keys(ui, session);
         } else if self.adding_text && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.adding_text = false;
-        }
-    }
-
-    fn type_keys(&mut self, ui: &Ui, session: &Session) {
-        let Some(typing) = &mut self.typing else { return };
-        let now = ui.input(|i| i.time);
-        let mut finish = false;
-        let mut used = false;
-        let mut copied = None;
-        // Everything that is used here must not reach the view or the shortcuts. The context is locked in here:
-        // asking it for anything would wait forever.
-        ui.input_mut(|i| {
-            i.events.retain(|event| {
-                let mine = match event {
-                    Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) | Event::Paste(text) => {
-                        typing.insert(text, now);
-                        true
-                    }
-                    Event::Cut => {
-                        if typing.has_selection() {
-                            copied = Some(typing.selected_text());
-                            typing.delete(Step::Char, false, now);
-                        }
-                        true
-                    }
-                    Event::Copy => {
-                        if typing.has_selection() {
-                            copied = Some(typing.selected_text());
-                        }
-                        true
-                    }
-                    Event::Key { key, pressed: true, modifiers, .. } => {
-                        let (extend, word) = (modifiers.shift, modifiers.command);
-                        let step = if word { Step::Word } else { Step::Char };
-                        match key {
-                            Key::Escape => finish = true,
-                            Key::Enter => typing.insert("\n", now),
-                            Key::Tab => {}
-                            Key::ArrowLeft => typing.step(step, false, extend),
-                            Key::ArrowRight => typing.step(step, true, extend),
-                            Key::ArrowUp => typing.step_line(false, extend),
-                            Key::ArrowDown => typing.step_line(true, extend),
-                            Key::Home => typing.step(if word { Step::All } else { Step::Line }, false, extend),
-                            Key::End => typing.step(if word { Step::All } else { Step::Line }, true, extend),
-                            Key::Backspace => typing.delete(step, false, now),
-                            Key::Delete => typing.delete(step, true, now),
-                            Key::A if word => typing.select(0..usize::MAX),
-                            Key::B if word => typing.change_style(&StyleChange::Bold(!typing.attributes().bold), now),
-                            Key::I if word => {
-                                typing.change_style(&StyleChange::Italic(!typing.attributes().italic), now);
-                            }
-                            _ => return modifiers.command || modifiers.alt || is_function_key(*key),
-                        }
-                        true
-                    }
-                    _ => false,
-                };
-                used |= mine;
-                !mine
-            });
-        });
-        if let Some(text) = copied {
-            ui.ctx().copy_text(text);
-        }
-        if used {
-            self.caret_since = now;
-        }
-        if finish {
-            self.finish(session);
         }
     }
 
@@ -1036,6 +969,75 @@ fn layers(status: &Status, page: PageId) -> Option<Layers> {
 /// Whether the changed thing is a picture of its own, see [`Layers`].
 fn is_lifted(status: &Status, page: PageId) -> bool {
     layers(status, page).is_some()
+}
+
+/// Common in-place input handling. Returns true when the user has finished typing.
+pub(crate) fn type_keys<T>(ui: &Ui, typing: &mut Typing<T>, caret_since: &mut f64) -> bool {
+    let now = ui.input(|i| i.time);
+    let mut finish = false;
+    let mut used = false;
+    let mut copied = None;
+    // Everything that is used here must not reach the view or the shortcuts. The context is locked in here:
+    // asking it for anything would wait forever.
+    ui.input_mut(|i| {
+        i.events.retain(|event| {
+            let mine = match event {
+                Event::Text(text) | Event::Ime(ImeEvent::Commit(text)) | Event::Paste(text) => {
+                    typing.insert(text, now);
+                    true
+                }
+                Event::Cut => {
+                    if typing.has_selection() {
+                        copied = Some(typing.selected_text());
+                        typing.delete(Step::Char, false, now);
+                    }
+                    true
+                }
+                Event::Copy => {
+                    if typing.has_selection() {
+                        copied = Some(typing.selected_text());
+                    }
+                    true
+                }
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    let (extend, word) = (modifiers.shift, modifiers.command);
+                    let step = if word { Step::Word } else { Step::Char };
+                    match key {
+                        Key::Escape => finish = true,
+                        Key::Enter => typing.insert("\n", now),
+                        // Text events insert spaces. The physical key must not also scroll the view.
+                        Key::Tab | Key::Space => {}
+                        Key::ArrowLeft => typing.step(step, false, extend),
+                        Key::ArrowRight => typing.step(step, true, extend),
+                        Key::ArrowUp => typing.step_line(false, extend),
+                        Key::ArrowDown => typing.step_line(true, extend),
+                        Key::Home => typing.step(if word { Step::All } else { Step::Line }, false, extend),
+                        Key::End => typing.step(if word { Step::All } else { Step::Line }, true, extend),
+                        Key::Backspace => typing.delete(step, false, now),
+                        Key::Delete => typing.delete(step, true, now),
+                        Key::A if word => typing.select(0..usize::MAX),
+                        Key::B if word => typing.change_style(&StyleChange::Bold(!typing.attributes().bold), now),
+                        Key::I if word => {
+                            typing.change_style(&StyleChange::Italic(!typing.attributes().italic), now);
+                        }
+                        _ => return modifiers.command || modifiers.alt || is_function_key(*key),
+                    }
+                    true
+                }
+                _ => false,
+            };
+            used |= mine;
+            !mine
+        });
+    });
+    if let Some(text) = copied {
+        ui.ctx().copy_text(text);
+    }
+    if used {
+        *caret_since = now;
+    }
+
+    finish
 }
 
 fn is_function_key(key: Key) -> bool {

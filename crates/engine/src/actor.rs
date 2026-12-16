@@ -94,7 +94,7 @@ impl Actor {
             }
             waiting.extend(commands.try_iter());
             // Somebody who types fast only needs to see the latest version.
-            let next = waiting.iter().find(|c| !matches!(c, Command::List(_) | Command::Read(_)));
+            let next = waiting.iter().find(|c| !matches!(c, Command::List(_) | Command::Read(_) | Command::Barrier(_)));
             if matches!((&command, next), (Command::Draft(..), Some(Command::Draft(..)))) {
                 continue;
             }
@@ -138,7 +138,12 @@ impl Actor {
 
     fn execute(&mut self, command: Command) {
         match command {
-            Command::Close | Command::Password(_) => {}
+            Command::Barrier(done) => done(),
+            Command::Close
+            | Command::Password(_)
+            | Command::Lift(_)
+            | Command::Diagram(..)
+            | Command::PreviewLabel(..) => {}
             Command::List(page) => {
                 let list = match (self.draft.as_ref().and_then(|d| d.layer(page)), self.pages.index_of(page)) {
                     (Some(list), _) => Ok(list),

@@ -95,7 +95,8 @@ fn write_copies() -> Vec<Copy> {
         let documents = std::env::var_os("USERPROFILE").map(|home| Path::new(&home).join("Documents"));
         let folders = [beside, documents.filter(|d| d.is_dir()), Some(std::env::temp_dir())];
         let file = folders.into_iter().flatten().find_map(|folder| {
-            let file = free_name(&folder, &name);
+            let extension = if original.as_deref().is_some_and(kokodoc_engine::vsdx::is_vsdx) { "vsdx" } else { "pdf" };
+            let file = free_name(&folder, &name, extension);
             document.write_copy(&file, PATIENCE).ok().map(|()| file)
         });
         Copy { name, file }
@@ -104,9 +105,9 @@ fn write_copies() -> Vec<Copy> {
 }
 
 /// "Отчёт (восстановлено).pdf" or, if there is one already, "Отчёт (восстановлено 2).pdf".
-fn free_name(folder: &Path, name: &str) -> PathBuf {
+fn free_name(folder: &Path, name: &str, extension: &str) -> PathBuf {
     let number = |n: usize| if n == 1 { String::new() } else { format!(" {n}") };
-    let file = |n: usize| folder.join(format!("{name} (восстановлено{}).pdf", number(n)));
+    let file = |n: usize| folder.join(format!("{name} (восстановлено{}).{extension}", number(n)));
     (1..1000).map(file).find(|file| !file.exists()).unwrap_or_else(|| file(1000))
 }
 
@@ -131,10 +132,10 @@ mod tests {
         let folder = std::env::temp_dir().join("kokodoc-names");
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let first = free_name(&folder, "Отчёт");
+        let first = free_name(&folder, "Отчёт", "pdf");
         assert!(first.ends_with("Отчёт (восстановлено).pdf"));
         std::fs::write(&first, "").unwrap();
-        assert!(free_name(&folder, "Отчёт").ends_with("Отчёт (восстановлено 2).pdf"));
+        assert!(free_name(&folder, "Отчёт", "pdf").ends_with("Отчёт (восстановлено 2).pdf"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

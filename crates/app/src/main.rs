@@ -9,17 +9,26 @@ use eframe::{egui, egui_wgpu, wgpu};
 use kokodoc::settings::Settings;
 use kokodoc::{App, crash};
 
+mod launch;
+
 fn main() {
     crash::watch();
-    let settings = Settings::load();
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let launch::Launch::Start(mut listener) = launch::start(&files) else { return };
+    let settings = Settings::load();
     // Direct3D 12 is a part of Windows and works without a graphics card, too. The others are for computers
     // whose driver cannot cope with it.
     let mut problem = String::new();
     for backends in [wgpu::Backends::DX12, wgpu::Backends::VULKAN | wgpu::Backends::GL] {
         let (files, settings) = (files.clone(), settings.clone());
         let options = window(&settings, graphics(backends));
-        let create = move |cc: &eframe::CreationContext| App::new(&cc.egui_ctx, files, settings);
+        let create = |cc: &eframe::CreationContext| {
+            let mut app = App::new(&cc.egui_ctx, files, settings);
+            if let Some(pipe) = listener.take() {
+                app.receive_windows(pipe.listen(&cc.egui_ctx));
+            }
+            app
+        };
         match eframe::run_native("kokodoc", options, Box::new(|cc| Ok(Box::new(create(cc))))) {
             Ok(()) => return,
             Err(e) => problem = e.to_string(),

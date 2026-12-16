@@ -219,6 +219,20 @@ fn print_page(
 
 /// Prints pages of a document.
 fn run(doc: &Document, pages: &[usize], title: &str, job: PrintJob, progress: &PrintProgress) -> Result<()> {
+    print_lists(pages, title, job, progress, |index| {
+        let info = doc.page_info(index)?;
+        let list = doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)?;
+        Ok((list, [info.width, info.height]))
+    })
+}
+
+pub(crate) fn print_lists(
+    pages: &[usize],
+    title: &str,
+    job: PrintJob,
+    progress: &PrintProgress,
+    list: impl Fn(usize) -> Result<(DisplayList, [f32; 2])>,
+) -> Result<()> {
     let mut setup = match job.setup {
         Some(setup) => setup,
         None => PrinterSetup::new(&job.printer)?,
@@ -233,10 +247,9 @@ fn run(doc: &Document, pages: &[usize], title: &str, job: PrintJob, progress: &P
     let printing = Printing::start(&setup, title, job.output.as_deref())?;
     for index in order {
         progress.check()?;
-        let info = doc.page_info(index)?;
-        let list = doc.page_list(index, LIST_ANNOTS | LIST_WIDGETS, None)?;
+        let (list, size) = list(index)?;
         printing.begin_page()?;
-        print_page(&printing, &list, [info.width, info.height], job.scaling, progress)?;
+        print_page(&printing, &list, size, job.scaling, progress)?;
         printing.end_page()?;
         progress.done.fetch_add(1, Ordering::Relaxed);
     }

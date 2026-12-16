@@ -672,7 +672,7 @@ impl Drop for DisplayList {
 }
 
 impl DisplayList {
-    fn new(raw: *mut ffi::fz_display_list, stats: ListStats, is_clear: bool) -> Result<Self> {
+    pub(crate) fn new(raw: *mut ffi::fz_display_list, stats: ListStats, is_clear: bool) -> Result<Self> {
         let raw = NonNull::new(raw).ok_or_else(|| Error::new("no display list"))?;
         Ok(Self { raw, stats, is_clear })
     }

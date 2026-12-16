@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Color32, Context, FontId, Frame, Key, KeyboardShortcut, Layout, Margin, Modifiers, Pos2, Rect,
-    RichText, Sense, TextEdit, Ui, vec2,
+    RichText, TextEdit, Ui, ViewportId, vec2,
 };
 use kokodoc_engine::attachments::FileChoice;
 use kokodoc_engine::images::PictureSource;
@@ -15,6 +15,7 @@ use kokodoc_engine::pdf::Point;
 use kokodoc_engine::render::Renderer;
 use kokodoc_engine::safety::{Mutex, guarded};
 use kokodoc_engine::session::{Notice, Phase, Session, Status};
+use kokodoc_engine::vsdx::{Change, Kind, is_vsdx};
 
 use crate::commands::UiCommand;
 use crate::crash;
@@ -40,6 +41,7 @@ const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, K
 const SHORTCUTS: &[(Modifiers, Key, UiCommand)] = &[
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, UiCommand::SaveAs),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, UiCommand::Redo),
+    (Modifiers::COMMAND, Key::T, UiCommand::NewTab),
     (Modifiers::COMMAND, Key::O, UiCommand::Open),
     (Modifiers::COMMAND, Key::S, UiCommand::Save),
     (Modifiers::COMMAND, Key::P, UiCommand::Print),
@@ -57,57 +59,87 @@ struct Toast {
     until: f64,
 }
 
+mod windows;
+use windows::{Drag, Strip};
+
+/// Child viewports run independently on the UI thread. Their callbacks keep a weak reference only.
 pub struct App {
+    desktop: Arc<Mutex<Desktop>>,
+    incoming: Option<std::sync::mpsc::Receiver<Vec<PathBuf>>>,
+}
+
+struct Desktop {
+    ctx: Context,
     renderer: Renderer,
-    wake: Arc<dyn Fn() + Send + Sync>,
-    tabs: Vec<Tab>,
-    active: usize,
     cache: TileCache,
     settings: Settings,
+    /// The window being drawn. Between callbacks this is always the root.
+    window: Window,
+    others: Vec<Window>,
+    next_window: u64,
+    drag: Option<Drag>,
+    /// What is printed goes to this file (automatic tests).
+    print_output: Option<PathBuf>,
+}
+
+/// A start tab has no document thread. A document carries its repaint address when changing windows.
+struct Slot {
+    document: Option<Box<Tab>>,
+    repaint: Arc<Mutex<ViewportId>>,
+}
+
+impl Slot {
+    fn new(id: ViewportId) -> Self {
+        Self { document: None, repaint: Arc::new(Mutex::new(id)) }
+    }
+
+    fn wake(&self, ctx: &Context) -> Arc<dyn Fn() + Send + Sync> {
+        let (address, ctx) = (self.repaint.clone(), ctx.clone());
+        Arc::new(move || {
+            let id = *address.lock();
+            ctx.request_repaint_of(id);
+        })
+    }
+}
+
+struct Window {
+    id: ViewportId,
+    builder: egui::ViewportBuilder,
+    strip: Strip,
+    theme: Option<egui::SystemTheme>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    tabs: Vec<Slot>,
+    active: usize,
     toasts: Vec<Toast>,
     focus_search: bool,
     question: Option<Question>,
     printing: PrintWindow,
-    /// What is printed goes to this file (automatic tests).
-    print_output: Option<PathBuf>,
     /// The window is being closed; documents with unsaved changes are dealt with one after the other.
     quitting: bool,
     /// Text collected in the background for the clipboard.
     clipboard: Arc<Mutex<Option<String>>>,
     dialogs: Dialogs,
-    /// The part of the side panel that shows pages, where files can be dropped.
     pages_area: Rect,
-    /// Since when a document has been busy, for showing the progress only if it takes longer.
     busy_since: Option<f64>,
     window_title: String,
-    /// The place for what comes from the clipboard, and when it was asked for.
     paste_at: Option<(u64, PageId, Point, f64)>,
-    /// How many times in a row something went wrong in the interface.
     failed_frames: u32,
 }
 
-/// The interface is drawn anew for every frame, so most mistakes are gone with the frame. After this many, the
-/// program gives up.
-const MAX_FAILED_FRAMES: u32 = 5;
-
-impl App {
-    pub fn new(ctx: &Context, files: Vec<PathBuf>, settings: Settings) -> Self {
-        theme::install(ctx);
-        // Ctrl+plus changes the size of the page, not of the whole interface.
-        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+impl Window {
+    fn new(ctx: &Context, id: ViewportId, builder: egui::ViewportBuilder) -> Self {
         let repaint = ctx.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint.request_repaint());
-        let for_renderer = wake.clone();
-        let mut app = Self {
-            renderer: Renderer::new(move || for_renderer()),
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || repaint.request_repaint_of(id));
+        Self {
+            id,
+            builder,
+            strip: Strip::default(),
+            theme: None,
             dialogs: Dialogs::new(wake.clone()),
             printing: PrintWindow::new(wake.clone()),
-            print_output: None,
             wake,
-            tabs: Vec::new(),
+            tabs: vec![Slot::new(id)],
             active: 0,
-            cache: TileCache::default(),
-            settings,
             toasts: Vec::new(),
             focus_search: false,
             question: None,
@@ -118,107 +150,202 @@ impl App {
             window_title: String::new(),
             paste_at: None,
             failed_frames: 0,
+        }
+    }
+
+    fn document(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)?.document.as_deref()
+    }
+
+    fn document_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)?.document.as_deref_mut()
+    }
+
+    fn documents(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter_map(|s| s.document.as_deref())
+    }
+
+    fn documents_mut(&mut self) -> impl Iterator<Item = &mut Tab> {
+        self.tabs.iter_mut().filter_map(|s| s.document.as_deref_mut())
+    }
+
+    fn find(&self, mut test: impl FnMut(&Tab) -> bool) -> Option<usize> {
+        self.tabs.iter().position(|slot| slot.document.as_deref().is_some_and(&mut test))
+    }
+
+    fn take(&mut self, index: usize) -> Slot {
+        let slot = self.tabs.remove(index);
+        if self.active > index || self.active == self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        slot
+    }
+
+    fn insert(&mut self, index: usize, slot: Slot) {
+        *slot.repaint.lock() = self.id;
+        self.tabs.insert(index, slot);
+        self.active = index;
+    }
+
+    fn blocked(&self) -> bool {
+        self.quitting || self.question.is_some() || self.printing.is_open() || self.dialogs.pending()
+    }
+}
+
+const MAX_FAILED_FRAMES: u32 = 5;
+
+impl App {
+    pub fn new(ctx: &Context, files: Vec<PathBuf>, settings: Settings) -> Self {
+        theme::install(ctx);
+        if let Some(dark) = settings.dark {
+            ctx.set_theme(egui::Theme::from_dark_mode(dark));
+        }
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut desktop = Desktop {
+            ctx: ctx.clone(),
+            renderer: Renderer::for_windows(),
+            cache: TileCache::default(),
+            window: Window::new(ctx, ViewportId::ROOT, Default::default()),
+            others: Vec::new(),
+            next_window: 1,
+            settings,
+            drag: None,
+            print_output: None,
         };
         for file in files {
-            app.open(&file);
+            desktop.open(&file);
         }
-        app
+        Self { desktop: Arc::new(Mutex::new(desktop)), incoming: None }
+    }
+
+    pub fn receive_windows(&mut self, requests: std::sync::mpsc::Receiver<Vec<PathBuf>>) {
+        self.incoming = Some(requests);
+    }
+
+    pub fn open(&mut self, path: &Path) {
+        self.desktop.lock().open(path);
     }
 
     // ---- for automatic tests ----
 
-    /// Shows a page of the current document, counted from 1.
     pub fn go_to_page(&mut self, page: usize) {
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        if let Some(tab) = self.desktop.lock().window.document_mut() {
             tab.view.go_to(page - 1, 0.0);
         }
     }
 
-    /// Number of search results in the current document.
     pub fn hit_count(&self) -> usize {
-        self.tabs.get(self.active).and_then(|t| t.finder.search.as_ref()).map_or(0, |s| s.hit_count())
+        self.desktop.lock().window.document().and_then(|t| t.finder.search.as_ref()).map_or(0, |s| s.hit_count())
     }
 
-    /// State of the current document.
     pub fn status(&self) -> Option<Status> {
-        self.tabs.get(self.active).map(|t| t.session.status())
+        self.desktop.lock().window.document().map(|t| t.session.status())
     }
 
-    /// The next file dialog answers with these files instead of appearing.
     pub fn prepare_answer(&mut self, files: Vec<PathBuf>) {
-        self.dialogs.prepare_answer(files);
+        self.desktop.lock().window.dialogs.prepare_answer(files);
     }
 
-    /// Print jobs go to a file instead of the printer from now on.
     pub fn prepare_print_output(&mut self, file: PathBuf) {
-        self.print_output = Some(file);
+        self.desktop.lock().print_output = Some(file);
     }
 
-    /// Whether everything on screen is final.
     pub fn is_settled(&self) -> bool {
-        self.renderer.is_idle()
-            && self.tabs.iter().all(|t| {
+        let desktop = self.desktop.lock();
+        desktop.renderer.is_idle()
+            && desktop.windows().flat_map(Window::documents).all(|t| {
                 let status = t.session.status();
                 let searching = t.finder.search.as_ref().is_some_and(|s| !s.is_finished());
-                !searching && status.phase != Phase::Opening && status.busy.is_none() && status.printing.is_none()
+                !searching
+                    && !t.session.diagram_pending()
+                    && status.phase != Phase::Opening
+                    && status.busy.is_none()
+                    && status.printing.is_none()
             })
     }
+}
 
-    // ---- documents ----
+impl Desktop {
+    fn windows(&self) -> impl Iterator<Item = &Window> {
+        std::iter::once(&self.window).chain(&self.others)
+    }
 
-    pub fn open(&mut self, path: &Path) {
+    fn open(&mut self, path: &Path) {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-        // A file that is already open is brought to the front.
-        if let Some(at) = self.tab_with(&path) {
-            self.active = at;
+        // Keep a single editing session for each file, even across windows.
+        if let Some((id, index)) = self.tab_with(&path) {
+            if self.window.document().is_none() && self.window.tabs.len() > 1 {
+                self.window.take(self.window.active);
+            }
+            if id == self.window.id {
+                self.window.active =
+                    self.window.find(|t| t.session.status().path.as_deref() == Some(&path)).unwrap_or(index);
+            } else if let Some(other) = self.others.iter_mut().find(|w| w.id == id) {
+                other.active = index;
+                self.ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Minimized(false));
+                self.ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+            }
             return;
         }
         self.settings.remember(&path);
-        let session = Session::open(&path, &self.renderer, self.wake.clone());
-        self.add_tab(Tab::new(session, self.settings.panel));
+        let mut slot = Slot::new(self.window.id);
+        let session = Session::open(&path, &self.renderer, slot.wake(&self.ctx));
+        slot.document = Some(Box::new(Tab::new(session, self.settings.panel)));
+        self.add_tab(slot);
     }
 
-    /// Makes a new document out of files.
     fn join(&mut self, files: Vec<PathBuf>) {
+        let mut slot = Slot::new(self.window.id);
         let mut tab = Tab::new(
-            Session::create(files.clone(), &self.renderer, self.wake.clone()),
+            Session::create(files.clone(), &self.renderer, slot.wake(&self.ctx)),
             self.settings.panel.or(Some(Panel::Pages)),
         );
         if let [file] = &files[..] {
             tab.suggested_name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         }
-        self.add_tab(tab);
+        slot.document = Some(Box::new(tab));
+        self.add_tab(slot);
     }
 
-    fn add_tab(&mut self, tab: Tab) {
-        self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+    /// Opening a file on a start page replaces just that page.
+    fn add_tab(&mut self, slot: Slot) {
+        let window = &mut self.window;
+        if window.document().is_none() && !window.tabs.is_empty() {
+            window.tabs[window.active] = slot;
+        } else {
+            window.insert(window.tabs.len(), slot);
+        }
     }
 
-    fn tab_with(&self, path: &Path) -> Option<usize> {
-        self.tabs.iter().position(|t| t.session.status().path.as_deref() == Some(path))
+    fn tab_with(&self, path: &Path) -> Option<(ViewportId, usize)> {
+        self.windows().find_map(|w| {
+            let at = w.find(|t| t.session.status().path.as_deref() == Some(path))?;
+            Some((w.id, at))
+        })
     }
 
     fn tab(&mut self, id: u64) -> Option<&mut Tab> {
-        self.tabs.iter_mut().find(|t| t.session.id() == id)
+        self.window.documents_mut().find(|t| t.session.id() == id)
     }
 
     fn toast(&mut self, ctx: &Context, text: impl Into<String>, error: bool) {
         let (text, until) = (text.into(), now(ctx) + if error { 8.0 } else { 4.0 });
-        self.toasts.retain(|t| t.text != text);
-        self.toasts.push(Toast { text, error, until });
+        self.window.toasts.retain(|t| t.text != text);
+        self.window.toasts.push(Toast { text, error, until });
     }
 
     /// Closes a document, after a question if there are unsaved changes.
     fn close_tab(&mut self, index: usize) {
-        let tab = &mut self.tabs[index];
+        let Some(tab) = self.window.tabs[index].document.as_deref_mut() else {
+            return self.remove_tab(index);
+        };
         let typed = tab.has_typed();
         tab.finish_typing();
         let status = tab.session.status();
         if status.phase == Phase::Ready && (status.modified || typed || status.busy.is_some()) {
-            self.active = index;
+            self.window.active = index;
             if status.busy.is_none() {
-                self.question = Some(Question::Close { tab: tab.session.id(), name: tab.name(&status) });
+                self.window.question = Some(Question::Close { tab: tab.session.id(), name: tab.name(&status) });
             }
             return;
         }
@@ -226,9 +353,13 @@ impl App {
     }
 
     fn remove_tab(&mut self, index: usize) {
-        self.tabs.remove(index);
-        if self.active > index || self.active == self.tabs.len() {
-            self.active = self.active.saturating_sub(1);
+        let closed_document = self.window.take(index).document.is_some();
+        if closed_document
+            && self.window.tabs.is_empty()
+            && !self.window.quitting
+            && self.others.iter().all(|w| w.tabs.is_empty())
+        {
+            self.window.tabs.push(Slot::new(self.window.id));
         }
     }
 
@@ -243,7 +374,7 @@ impl App {
         if status.needs_name {
             self.save_as(id);
         } else if status.signed && status.modified && !confirmed {
-            self.question = Some(Question::Signed { tab: id, name: tab.name(&status) });
+            self.window.question = Some(Question::Signed { tab: id, name: tab.name(&status) });
         } else if status.modified {
             tab.session.save();
         }
@@ -256,17 +387,17 @@ impl App {
         if status.busy.is_none() && status.phase == Phase::Ready {
             let damaged = status.needs_name && status.path.is_some();
             let suggestion = tab.suggestion(&status, if damaged { " (исправленный)" } else { "" });
-            self.dialogs.ask(Purpose::SaveAs { tab: id }, Some(&suggestion));
+            self.window.dialogs.ask(Purpose::SaveAs { tab: id }, Some(&suggestion));
         }
     }
 
     /// Carries out results of file dialogs.
     fn use_picked(&mut self, ctx: &Context) {
-        for (purpose, mut files) in self.dialogs.take() {
+        for (purpose, mut files) in self.window.dialogs.take() {
             if files.is_empty() {
                 // The user changed their mind, so nothing is closed either.
-                self.quitting = false;
-                self.tabs.iter_mut().for_each(|t| t.close_when_saved = false);
+                self.window.quitting = false;
+                self.window.documents_mut().for_each(|t| t.close_when_saved = false);
                 continue;
             }
             match purpose {
@@ -282,21 +413,31 @@ impl App {
                     }
                 }
                 Purpose::SaveAs { tab } => {
-                    let other = self.tab_with(&files[0]).filter(|&i| self.tabs[i].session.id() != tab);
+                    let other = self.tab_with(&files[0]).filter(|&(id, i)| {
+                        id != self.window.id
+                            || self.window.tabs[i].document.as_ref().is_some_and(|t| t.session.id() != tab)
+                    });
                     if other.is_some() {
                         self.toast(ctx, "Файл с таким именем открыт в другой вкладке. Выберите другое имя.", true);
                     } else if let Some(tab) = self.tab(tab) {
                         tab.session.save_as(&files[0]);
                     }
                 }
-                Purpose::Picture { tab, page, at, replace } => {
+                Purpose::Picture { tab, page, at, replace, .. } => {
                     let source = PictureSource::File(files.remove(0));
                     let Some(tab) = self.tab(tab) else { continue };
                     match replace {
                         None => tab.session.add_picture(page, source, at),
                         Some((key, picture)) => {
-                            tab.session.replace_picture(page, key, picture, source);
-                            tab.edit.await_replacement(&tab.session);
+                            if tab.diagram.is_some() {
+                                tab.session.change_diagram(
+                                    page,
+                                    Change::Picture { replace: Some(picture as u32), source, at: Point::default() },
+                                );
+                            } else {
+                                tab.session.replace_picture(page, key, picture, source);
+                                tab.edit.await_replacement(&tab.session);
+                            }
                         }
                     }
                 }
@@ -324,7 +465,7 @@ impl App {
     }
 
     fn use_answer(&mut self, ctx: &Context, answer: Answer) {
-        self.question = None;
+        self.window.question = None;
         match answer {
             Answer::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
             Answer::SaveAndClose(id) => {
@@ -334,7 +475,7 @@ impl App {
                 self.save(id, false);
             }
             Answer::CloseWithoutSaving(id) => {
-                if let Some(index) = self.tabs.iter().position(|t| t.session.id() == id) {
+                if let Some(index) = self.window.find(|t| t.session.id() == id) {
                     self.remove_tab(index);
                 }
             }
@@ -346,21 +487,22 @@ impl App {
                 }
             }
             Answer::Cancel => {
-                self.quitting = false;
-                self.tabs.iter_mut().for_each(|t| t.close_when_saved = false);
+                self.window.quitting = false;
+                self.window.documents_mut().for_each(|t| t.close_when_saved = false);
             }
         }
     }
 
     /// Tells the user what the documents report.
     fn use_notices(&mut self, ctx: &Context) {
-        for index in 0..self.tabs.len() {
-            for notice in self.tabs[index].session.take_notices() {
-                let tab = &mut self.tabs[index];
+        for index in 0..self.window.tabs.len() {
+            let Some(tab) = &self.window.tabs[index].document else { continue };
+            for notice in tab.session.take_notices() {
+                let tab = self.window.tabs[index].document.as_deref_mut().unwrap();
                 match notice {
                     Notice::Failed(action, reason) => {
                         tab.close_when_saved = false;
-                        self.quitting = false;
+                        self.window.quitting = false;
                         let cancelled = reason.contains("saving was cancelled");
                         let text = if cancelled {
                             messages::explain(&reason)
@@ -401,14 +543,14 @@ impl App {
                     }
                     Notice::PasswordNeeded { insertion, file, wrong } => {
                         let id = tab.session.id();
-                        self.question =
+                        self.window.question =
                             Some(Question::Password { tab: id, insertion, file, wrong, text: String::new() });
                     }
                 }
             }
         }
         // Documents that were only waiting to be saved.
-        while let Some(index) = self.tabs.iter().position(|t| {
+        while let Some(index) = self.window.find(|t| {
             let status = t.session.status();
             t.close_when_saved && !status.modified && status.busy.is_none()
         }) {
@@ -416,41 +558,21 @@ impl App {
         }
     }
 
-    /// Asks about unsaved changes in one document after the other, then closes the window.
-    fn quit(&mut self, ctx: &Context) {
-        let unsettled = self.tabs.iter().position(|t| {
-            let status = t.session.status();
-            status.phase == Phase::Ready && (status.modified || t.has_typed() || status.busy.is_some())
-        });
-        if unsettled.is_some() && ctx.input(|i| i.viewport().close_requested()) {
-            self.quitting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if !self.quitting || self.question.is_some() {
-            return;
-        }
-        match unsettled {
-            // Waits while the document is being saved or its name is being asked for.
-            Some(index) if !self.tabs[index].close_when_saved => self.close_tab(index),
-            Some(_) => {}
-            None => {
-                self.quitting = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        }
-    }
-
     // ---- commands ----
 
     fn perform(&mut self, ctx: &Context, command: UiCommand) {
         match command {
-            UiCommand::Open => return self.dialogs.ask(Purpose::Open, None),
-            UiCommand::Join => return self.dialogs.ask(Purpose::Join, None),
-            _ if self.tabs.is_empty() => return,
-            UiCommand::CloseTab => return self.close_tab(self.active),
+            UiCommand::Open => return self.window.dialogs.ask(Purpose::Open, None),
+            UiCommand::Join => return self.window.dialogs.ask(Purpose::Join, None),
+            UiCommand::NewTab => {
+                self.window.insert(self.window.tabs.len(), Slot::new(self.window.id));
+                return;
+            }
+            UiCommand::CloseTab if !self.window.tabs.is_empty() => return self.close_tab(self.window.active),
+            _ if self.window.document().is_none() => return,
             _ => {}
         }
-        let tab = &mut self.tabs[self.active];
+        let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
         let id = tab.session.id();
         let status = tab.session.status();
         if status.phase != Phase::Ready {
@@ -458,6 +580,12 @@ impl App {
         }
         // Text that is being edited has its own history; everything else begins with the text finished.
         match command {
+            UiCommand::Undo | UiCommand::Redo if tab.diagram.as_ref().is_some_and(|d| d.is_typing()) => {
+                if let Some(d) = &mut tab.diagram {
+                    d.travel(command == UiCommand::Redo);
+                }
+                return;
+            }
             UiCommand::Undo | UiCommand::Redo if tab.edit.is_typing() => {
                 tab.edit.travel(command == UiCommand::Redo);
                 return;
@@ -473,8 +601,8 @@ impl App {
             pages.entries.get(at + 1).map(|e| e.id)
         };
         match command {
-            UiCommand::Open | UiCommand::Join | UiCommand::CloseTab => {}
-            UiCommand::Find => self.focus_search = true,
+            UiCommand::Open | UiCommand::Join | UiCommand::NewTab | UiCommand::CloseTab => {}
+            UiCommand::Find => self.window.focus_search = true,
             UiCommand::Copy | UiCommand::Cut if tab.edit.is_typing() => {
                 if let Some(text) = tab.edit.take_marked(command == UiCommand::Cut, now(ctx)) {
                     ctx.copy_text(text);
@@ -486,12 +614,12 @@ impl App {
             UiCommand::SelectAll if tab.edit.is_typing() => tab.edit.select_all(),
             UiCommand::SelectAll => tab.view.select_all(),
             UiCommand::Paste(place) => {
-                self.paste_at = place.map(|(page, at)| (id, page, at, now(ctx)));
+                self.window.paste_at = place.map(|(page, at)| (id, page, at, now(ctx)));
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             UiCommand::Follow(link) => {
                 if tab.view.follow(&link).is_none() && !link.uri.is_empty() {
-                    self.question = Some(Question::OpenUrl(link.uri));
+                    self.window.question = Some(Question::OpenUrl(link.uri));
                 }
             }
             UiCommand::SelectAllPages => tab.thumbnails.select(pages.entries.iter().map(|e| e.id)),
@@ -503,9 +631,22 @@ impl App {
             }
             UiCommand::Print => {
                 let all = pages.entries.iter().map(|e| e.id).collect();
-                self.printing.open(id, Pages { all, current: tab.view.current_page(), chosen });
+                self.window.printing.open(id, Pages { all, current: tab.view.current_page(), chosen });
             }
-            UiCommand::Edit => tab.edit.set_active(!tab.edit.active, &tab.session),
+            UiCommand::Edit => {
+                if let Some(diagram) = &mut tab.diagram {
+                    diagram.reset(&tab.session);
+                }
+                tab.edit.set_active(!tab.edit.active, &tab.session)
+            }
+            UiCommand::EditTextAt(page, at) if tab.diagram.is_some() => {
+                tab.edit.active = true;
+                tab.diagram.as_mut().unwrap().edit_at(&tab.session, &status, page, at);
+            }
+            UiCommand::AddTextAt(page, at) if tab.diagram.is_some() => {
+                tab.edit.active = true;
+                tab.session.change_diagram(page, Change::Add { kind: Kind::Text, at, text: String::new() });
+            }
             UiCommand::EditTextAt(page, at) => {
                 tab.edit.set_active(true, &tab.session);
                 tab.edit.edit_text_at(page, at);
@@ -515,7 +656,10 @@ impl App {
                 tab.edit.add_text_at(page, at);
             }
             UiCommand::AddPictureAt(page, at) => {
-                self.dialogs.ask(Purpose::Picture { tab: id, page, at: Some(at), replace: None }, None);
+                self.window.dialogs.ask(
+                    Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at: Some(at), replace: None },
+                    None,
+                );
             }
             UiCommand::DeletePicture => tab.edit.delete_picture(&tab.session),
             UiCommand::OnPage(page, command) => {
@@ -524,12 +668,22 @@ impl App {
             }
             UiCommand::AddPicture => {
                 let (page, at) = tab.middle(&status);
-                self.dialogs.ask(Purpose::Picture { tab: id, page, at, replace: None }, None);
+                self.window
+                    .dialogs
+                    .ask(Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at, replace: None }, None);
             }
             UiCommand::ReplacePicture => {
-                if let Some((page, key, index)) = tab.edit.chosen_picture() {
+                let picture = tab
+                    .diagram
+                    .as_ref()
+                    .and_then(|d| d.picture(&tab.session, &status))
+                    .or_else(|| tab.edit.chosen_picture());
+                if let Some((page, key, index)) = picture {
                     let replace = Some((key, index));
-                    self.dialogs.ask(Purpose::Picture { tab: id, page, at: None, replace }, None);
+                    self.window.dialogs.ask(
+                        Purpose::Picture { tab: id, diagram: tab.diagram.is_some(), page, at: None, replace },
+                        None,
+                    );
                 }
             }
             UiCommand::Undo => {
@@ -551,7 +705,9 @@ impl App {
             UiCommand::RotatePages(quarters) => tab.session.rotate_pages(chosen, quarters),
             UiCommand::InsertBlank => tab.session.insert_blank(behind(chosen.last())),
             UiCommand::InsertFiles => {
-                self.dialogs.ask(Purpose::Insert { tab: id, before: behind(chosen.last()) }, status.path.as_deref());
+                self.window
+                    .dialogs
+                    .ask(Purpose::Insert { tab: id, before: behind(chosen.last()) }, status.path.as_deref());
             }
             UiCommand::ExtractPages => {
                 let suggestion = match chosen[..] {
@@ -559,13 +715,13 @@ impl App {
                     _ => " (часть)".into(),
                 };
                 let suggestion = tab.suggestion(&status, &suggestion);
-                self.dialogs.ask(Purpose::Extract { tab: id, pages: chosen }, Some(&suggestion));
+                self.window.dialogs.ask(Purpose::Extract { tab: id, pages: chosen }, Some(&suggestion));
             }
             UiCommand::MovePages(before) => tab.session.move_pages(chosen, before),
-            UiCommand::AttachFiles => self.dialogs.ask(Purpose::Attach { tab: id }, None),
+            UiCommand::AttachFiles => self.window.dialogs.ask(Purpose::Attach { tab: id }, None),
             UiCommand::SaveFile(file, name) => {
                 let folder = status.path.as_deref().and_then(Path::parent).unwrap_or(Path::new(""));
-                self.dialogs.ask(Purpose::SaveFile { tab: id, file }, Some(&folder.join(name)));
+                self.window.dialogs.ask(Purpose::SaveFile { tab: id, file }, Some(&folder.join(name)));
             }
             UiCommand::DetachFile(key) => {
                 let name = status.files.iter().find(|f| f.key == key).map(|f| f.name.clone()).unwrap_or_default();
@@ -576,8 +732,16 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.question.is_some() || self.printing.is_open() {
+        if self.window.blocked() || self.drag.is_some() {
             return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.detach(None, None);
+        }
+        let backwards = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Tab));
+        if backwards || ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Tab)) {
+            let n = self.window.tabs.len();
+            self.window.active = (self.window.active + if backwards { n - 1 } else { 1 }) % n;
         }
         for (modifiers, key, command) in SHORTCUTS {
             // A text field has its own history.
@@ -589,7 +753,7 @@ impl App {
                 self.perform(ctx, command.clone());
             }
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(tab) = self.window.document_mut() else { return };
         let pressed = |shortcut: &KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         if pressed(&ZOOM_IN) || pressed(&ZOOM_IN_EQUALS) {
             tab.view.zoom_step(true);
@@ -606,7 +770,10 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
             tab.step_hit(false);
         }
-        if ctx.memory(|m| m.focused().is_some()) || tab.edit.is_typing() {
+        if ctx.memory(|m| m.focused().is_some())
+            || tab.edit.is_typing()
+            || tab.diagram.as_ref().is_some_and(|d| d.is_typing())
+        {
             return;
         }
         let pages_active = tab.pages_active && tab.panel == Some(Panel::Pages);
@@ -616,7 +783,10 @@ impl App {
             } else {
                 tab.view.select_all();
             }
-        } else if pages_active && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete)) {
+        } else if pages_active
+            && tab.diagram.is_none()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        {
             self.perform(ctx, UiCommand::DeletePages);
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
@@ -633,9 +803,9 @@ impl App {
     /// Puts a picture or a text from the clipboard onto a page: where the menu was opened, or in the middle of the
     /// screen.
     fn paste(&mut self, ctx: &Context, pasted: &egui::Event) {
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let asked = self.window.paste_at.take();
+        let Some(tab) = self.window.document_mut() else { return };
         let status = tab.session.status();
-        let asked = self.paste_at.take();
         if status.pages.is_empty() || status.busy.is_some() {
             return;
         }
@@ -650,6 +820,9 @@ impl App {
                     tab.edit.set_active(true, &tab.session);
                 }
                 let at = at.unwrap_or(Point::new(72.0, 72.0));
+                if tab.diagram.is_some() {
+                    return tab.session.change_diagram(page, Change::Add { kind: Kind::Text, at, text: text.clone() });
+                }
                 tab.edit.add_text_at(page, at);
                 return tab.edit.insert(text, now(ctx));
             }
@@ -661,7 +834,7 @@ impl App {
     }
 
     fn copy_selection(&mut self, ctx: &Context) {
-        let tab = &self.tabs[self.active];
+        let tab = self.window.document().unwrap();
         let Some(selection) = tab.view.selection() else { return };
         let (first, last) = (selection.first(), selection.last());
         let status = tab.session.status();
@@ -671,7 +844,7 @@ impl App {
             ctx.copy_text(selection::range_text(&details.text, range));
             return;
         }
-        let (clipboard, wake) = (self.clipboard.clone(), self.wake.clone());
+        let (clipboard, wake) = (self.window.clipboard.clone(), self.window.wake.clone());
         tab.session.collect_text((first.page, first.index), (last.page, last.index), move |text| {
             *clipboard.lock() = Some(text);
             wake();
@@ -685,10 +858,14 @@ impl App {
             return;
         }
         let at = files::drag_position(ctx).unwrap_or(Pos2::ZERO);
-        if let Some(tab) = self.tabs.get(self.active).filter(|t| t.panel == Some(Panel::Pages)) {
+        if let Some(tab) = self
+            .window
+            .document()
+            .filter(|t| t.panel == Some(Panel::Pages) && t.diagram.is_none() && !files.iter().any(|f| is_vsdx(f)))
+        {
             let status = tab.session.status();
             let ready = status.phase == Phase::Ready && status.busy.is_none();
-            let position = tab.thumbnails.drop_position(self.pages_area, at, status.pages.len());
+            let position = tab.thumbnails.drop_position(self.window.pages_area, at, status.pages.len());
             if let Some(position) = position.filter(|_| ready) {
                 let before = status.pages.entries.get(position).map(|e| e.id);
                 return tab.session.insert_files(files, before);
@@ -702,7 +879,7 @@ impl App {
         // Pictures land where they are dropped; without a document they become one.
         match self.page_under_files(at) {
             Some((page, place)) if documents.is_empty() => {
-                let tab = &mut self.tabs[self.active];
+                let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
                 tab.finish_typing();
                 for picture in pictures {
                     tab.session.add_picture(page, PictureSource::File(picture), Some(place));
@@ -714,7 +891,7 @@ impl App {
 
     /// The page where pictures would land that are being dragged over the window.
     fn page_under_files(&self, at: Pos2) -> Option<(PageId, Point)> {
-        let tab = self.tabs.get(self.active)?;
+        let tab = self.window.document()?;
         let status = tab.session.status();
         let ready = status.phase == Phase::Ready && status.busy.is_none();
         let (page, place) = tab.view.locate_drop(at).filter(|_| ready)?;
@@ -723,19 +900,19 @@ impl App {
 
     // ---- parts of the window ----
 
-    pub fn ui(&mut self, ui: &mut Ui) {
+    fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.use_picked(&ctx);
         self.use_dropped(&ctx);
-        let copied = self.clipboard.lock().take();
+        let copied = self.window.clipboard.lock().take();
         if let Some(text) = copied {
             ctx.copy_text(text);
             self.toast(&ctx, "Текст скопирован", false);
         }
-        self.cache.begin_frame(&ctx, &self.renderer);
+        self.cache.begin_frame(&ctx, &self.renderer, self.settings.paper);
         self.shortcuts(&ctx);
         let mut damaged = false;
-        for tab in &mut self.tabs {
+        for tab in self.window.documents_mut() {
             let status = tab.session.status();
             tab.follow_changes(&status);
             if status.info.was_repaired && status.phase == Phase::Ready {
@@ -749,21 +926,26 @@ impl App {
         }
         self.use_notices(&ctx);
         self.quit(&ctx);
-
-        self.active = self.active.min(self.tabs.len().saturating_sub(1));
-        self.pages_area = Rect::NOTHING;
-        if self.tabs.is_empty() {
+        if self.window.tabs.is_empty() {
+            return;
+        }
+        self.window.pages_area = Rect::NOTHING;
+        self.tab_bar(ui);
+        if self.window.tabs.is_empty() {
+            return;
+        }
+        if self.window.document().is_none() {
+            self.renderer.clear_window(self.window.id.0.value());
             self.welcome(ui);
         } else {
-            self.tab_bar(ui);
             self.document(ui);
         }
-        if let Some(question) = &mut self.question
+        if let Some(question) = &mut self.window.question
             && let Some(answer) = question.show(&ctx)
         {
             self.use_answer(&ctx, answer);
         }
-        if let Some((tab, job)) = self.printing.show(&ctx, self.print_output.as_ref())
+        if let Some((tab, job)) = self.window.printing.show(&ctx, self.print_output.as_ref())
             && let Some(tab) = self.tab(tab)
         {
             tab.session.print(job);
@@ -771,90 +953,26 @@ impl App {
         self.show_toasts(&ctx);
         self.drop_hint(&ctx);
         self.update_title(&ctx);
-        self.tabs.iter_mut().for_each(|t| t.edit.end_frame(&ctx));
+        self.window.documents_mut().for_each(|t| {
+            if let Some(d) = &mut t.diagram {
+                d.end_frame(&ctx);
+            } else {
+                t.edit.end_frame(&ctx);
+            }
+        });
     }
 
     fn update_title(&mut self, ctx: &Context) {
-        let name = self.tabs.get(self.active).map(|t| t.title(&t.session.status()));
+        let name = self.window.document().map(|t| t.title(&t.session.status()));
         let title = name.map_or_else(|| "kokodoc".to_owned(), |n| format!("{n} — kokodoc"));
-        if title != self.window_title {
+        if title != self.window.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.window_title = title;
-        }
-    }
-
-    fn tab_bar(&mut self, ui: &mut Ui) {
-        let (mut close, mut activate, mut open) = (None, None, false);
-        let fill = if ui.visuals().dark_mode { Color32::from_gray(24) } else { Color32::from_gray(234) };
-        egui::Panel::top("tabs")
-            .frame(Frame::new().fill(fill).inner_margin(Margin { left: 6, right: 6, top: 5, bottom: 0 }))
-            .show_separator_line(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (i, tab) in self.tabs.iter().enumerate() {
-                        let status = tab.session.status();
-                        let title = tab.title(&status);
-                        let color = ui.visuals().text_color();
-                        let mut job =
-                            egui::text::LayoutJob::simple_singleline(title.clone(), FontId::proportional(13.0), color);
-                        job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
-                        let galley = ui.painter().layout_job(job);
-                        let width = galley.size().x + 46.0;
-                        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Tab, true, &title));
-                        let background = if i == self.active {
-                            ui.visuals().panel_fill
-                        } else if response.hovered() {
-                            ui.visuals().widgets.hovered.weak_bg_fill
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        let corners = egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
-                        ui.painter().rect_filled(rect, corners, background);
-                        let text_at = egui::pos2(rect.left() + 12.0, rect.center().y - galley.size().y / 2.0);
-                        ui.painter().galley(text_at, galley, color);
-                        let cross =
-                            Rect::from_center_size(egui::pos2(rect.right() - 17.0, rect.center().y), vec2(20.0, 20.0));
-                        let cross_response = ui
-                            .interact(cross, response.id.with("close"), Sense::click())
-                            .on_hover_text("Закрыть (Ctrl+W)");
-                        if cross_response.hovered() {
-                            ui.painter().rect_filled(cross, 4.0, ui.visuals().widgets.active.weak_bg_fill);
-                        }
-                        ui.painter().text(
-                            cross.center(),
-                            egui::Align2::CENTER_CENTER,
-                            icon::CLOSE,
-                            theme::icon_font(9.0),
-                            theme::weak(ui),
-                        );
-                        if cross_response.clicked() || response.middle_clicked() {
-                            close = Some(i);
-                        } else if response.clicked() {
-                            activate = Some(i);
-                        }
-                        if let Some(path) = &status.path {
-                            response.on_hover_text(path.display().to_string());
-                        }
-                    }
-                    open =
-                        theme::icon_button_sized(ui, icon::ADD, "Открыть файл (Ctrl+O)", true, false, 28.0).clicked();
-                });
-            });
-        if open {
-            self.perform(ui.ctx(), UiCommand::Open);
-        }
-        if let Some(i) = activate {
-            self.active = i;
-        }
-        if let Some(i) = close {
-            self.close_tab(i);
+            self.window.window_title = title;
         }
     }
 
     fn document(&mut self, ui: &mut Ui) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.window.document() else { return };
         let status = tab.session.status();
         match &status.phase {
             Phase::Ready => {}
@@ -875,19 +993,36 @@ impl App {
         }
 
         let mut commands = Vec::new();
+        {
+            let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
+            if let Some(d) = &mut tab.diagram
+                && let Some((page, id)) = tab.session.added_shape()
+            {
+                tab.edit.active = true;
+                d.added(&tab.session, &status, page, id);
+            }
+        }
         self.toolbar(ui, &status, &mut commands);
-        if self.tabs[self.active].edit.active {
-            let tab = &mut self.tabs[self.active];
+        if self.window.document().unwrap().edit.active {
+            let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
             let frame = Frame::new().inner_margin(Margin::symmetric(8, 4));
             egui::Panel::top("edit-bar").exact_size(40.0).frame(frame).show(ui, |ui| {
-                ui.horizontal_centered(|ui| tab.edit.bar(ui, &tab.session, &mut commands));
+                ui.horizontal_centered(|ui| {
+                    if let Some(diagram) = &mut tab.diagram {
+                        ui.add_enabled_ui(status.busy.is_none(), |ui| {
+                            diagram.bar(ui, &tab.session, &status, &mut commands)
+                        });
+                    } else {
+                        tab.edit.bar(ui, &tab.session, &mut commands)
+                    }
+                });
             });
         }
         self.progress(ui, &status);
         let mut wanted = Vec::new();
         let mut actions = Vec::new();
         let files_at = if ui.input(|i| i.raw.hovered_files.is_empty()) { None } else { files::drag_position(ui.ctx()) };
-        let tab = &mut self.tabs[self.active];
+        let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
         tab.follow_search();
 
         if let Some(panel) = tab.panel {
@@ -908,6 +1043,9 @@ impl App {
                             (Panel::Search, icon::SEARCH, "Результаты поиска"),
                             (Panel::Files, icon::CLIP, "Прикреплённые файлы"),
                         ] {
+                            if which == Panel::Files && tab.diagram.is_some() {
+                                continue;
+                            }
                             if theme::icon_button(ui, symbol, hint, true, panel == which).clicked() {
                                 tab.panel = Some(which);
                             }
@@ -923,7 +1061,7 @@ impl App {
                                 current: tab.view.current_page(),
                                 visible: tab.view.visible_pages(),
                                 active: tab.pages_active,
-                                files_at,
+                                files_at: files_at.filter(|_| tab.diagram.is_none()),
                             };
                             let area = ui.available_rect_before_wrap();
                             let pressed = ui.input(|i| i.pointer.any_pressed());
@@ -932,7 +1070,10 @@ impl App {
                             }
                             let (thumbs, clicked) = tab.thumbnails.show(ui, &view, &mut self.cache, &mut commands);
                             // Without the row of buttons above the pages.
-                            self.pages_area = Rect::from_min_max(egui::pos2(area.left(), area.top() + 34.0), area.max);
+                            if tab.diagram.is_none() {
+                                self.window.pages_area =
+                                    Rect::from_min_max(egui::pos2(area.left(), area.top() + 34.0), area.max);
+                            }
                             if let Some(page) = clicked {
                                 tab.view.go_to(page, 0.0);
                             }
@@ -960,20 +1101,24 @@ impl App {
             // Pages in the main view are more important than thumbnails.
             wanted = shown.inner;
         }
-        self.settings.panel = tab.panel;
+        if ui.input(|i| i.focused) {
+            self.settings.panel = tab.panel;
+        }
 
-        let Tab { view, session, finder, edit, .. } = tab;
-        let edit = Some(edit).filter(|e| e.active && status.busy.is_none());
+        let Tab { view, session, finder, edit, diagram, .. } = tab;
+        let active = edit.active && status.busy.is_none();
+        let edit = (active && diagram.is_none()).then_some(edit);
+        let diagram = diagram.as_deref_mut().filter(|_| active);
         let highlights = |page: usize, key: PageKey| finder.highlights(session, page, key);
         let main = egui::CentralPanel::no_frame().show(ui, |ui| {
-            view.show(ui, session, &status, &self.renderer, &mut self.cache, &highlights, edit, &mut actions)
+            view.show(ui, session, &status, &self.renderer, &mut self.cache, &highlights, edit, diagram, &mut actions)
         });
         let mut tiles = main.inner;
         tiles.extend(wanted);
-        self.renderer.set_wanted(session.shared(), tiles);
+        self.renderer.set_wanted_in(self.window.id.0.value(), session.shared(), tiles);
         for action in actions {
             match action {
-                ViewAction::OpenUrl(url) => self.question = Some(Question::OpenUrl(url)),
+                ViewAction::OpenUrl(url) => self.window.question = Some(Question::OpenUrl(url)),
                 ViewAction::SaveFile(page, note, name) => {
                     commands.push(UiCommand::SaveFile(FileChoice::OnPage(page, note), name));
                 }
@@ -987,8 +1132,8 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
-        let focus_search = std::mem::take(&mut self.focus_search);
-        let tab = &mut self.tabs[self.active];
+        let focus_search = std::mem::take(&mut self.window.focus_search);
+        let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
         let frame = Frame::new().inner_margin(Margin::symmetric(8, 5));
         let free = status.busy.is_none();
         // Narrow windows do without buttons that have an equivalent elsewhere.
@@ -1007,7 +1152,7 @@ impl App {
                     }
                 };
                 button(ui, icon::OPEN, "Открыть файл (Ctrl+O)", true, UiCommand::Open);
-                let can_save = free && (status.modified || status.needs_name);
+                let can_save = free && (status.modified || status.needs_name || tab.has_typed());
                 button(ui, icon::SAVE, "Сохранить (Ctrl+S)", can_save, UiCommand::Save);
                 if show_print {
                     button(ui, icon::PRINT, "Печать (Ctrl+P)", free, UiCommand::Print);
@@ -1018,15 +1163,27 @@ impl App {
                     None => format!("{what} ({keys})"),
                 };
                 let undo = hint("Отменить", status.undo, "Ctrl+Z");
-                let can_undo = status.undo.is_some() || tab.edit.can_travel(false);
+                let can_undo = if let Some(d) = tab.diagram.as_ref().filter(|d| d.is_typing()) {
+                    d.can_travel(false)
+                } else {
+                    status.undo.is_some() || tab.edit.can_travel(false)
+                };
                 button(ui, icon::UNDO, &undo, free && can_undo, UiCommand::Undo);
                 let redo = hint("Вернуть", status.redo, "Ctrl+Y");
-                let can_redo = status.redo.is_some() || tab.edit.can_travel(true);
+                let can_redo = if let Some(d) = tab.diagram.as_ref().filter(|d| d.is_typing()) {
+                    d.can_travel(true)
+                } else {
+                    status.redo.is_some() || tab.edit.can_travel(true)
+                };
                 button(ui, icon::REDO, &redo, free && can_redo, UiCommand::Redo);
                 theme::divider(ui);
                 let editing = tab.edit.active;
-                if theme::icon_button(ui, icon::EDIT, "Править текст и картинки (Ctrl+E)", free, editing).clicked()
-                {
+                let edit_hint = if tab.diagram.is_some() {
+                    "Править схему (Ctrl+E)"
+                } else {
+                    "Править текст и картинки (Ctrl+E)"
+                };
+                if theme::icon_button(ui, icon::EDIT, edit_hint, free, editing).clicked() {
                     commands.push(UiCommand::Edit);
                 }
                 theme::divider(ui);
@@ -1035,7 +1192,7 @@ impl App {
                 tab.zoom_controls(ui, show_zoom);
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    more_menu(ui, status, commands);
+                    more_menu(ui, status, commands, tab.diagram.is_some());
                     tab.search_field(ui, focus_search, width > 720.0);
                 });
             });
@@ -1059,15 +1216,15 @@ impl App {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
         }
         let Some(busy) = &status.busy else {
-            self.busy_since = None;
+            self.window.busy_since = None;
             return;
         };
-        let since = *self.busy_since.get_or_insert(now(ui.ctx()));
+        let since = *self.window.busy_since.get_or_insert(now(ui.ctx()));
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         if now(ui.ctx()) - since < 0.4 {
             return;
         }
-        let tab = &self.tabs[self.active];
+        let tab = self.window.document().unwrap();
         let frame = Frame::new().inner_margin(Margin::symmetric(12, 6));
         egui::Panel::bottom("progress").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1089,38 +1246,48 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui) {
         let mut command = None;
         egui::CentralPanel::default().frame(Frame::new().inner_margin(8)).show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space((ui.available_height() * 0.14).max(16.0));
-                ui.label(RichText::new(icon::DOCUMENT).font(theme::icon_font(44.0)).color(theme::ACCENT));
-                ui.add_space(6.0);
-                ui.label(theme::heading("kokodoc"));
-                ui.label(RichText::new("Просмотр и правка PDF").color(theme::weak(ui)));
-                ui.add_space(16.0);
-                for (symbol, text, what) in [
-                    (icon::OPEN, "Открыть файл", UiCommand::Open),
-                    (icon::JOIN, "Соединить файлы в один", UiCommand::Join),
-                ] {
-                    let text = theme::icon_text(ui, symbol, text);
-                    if ui.add(egui::Button::new(text).min_size(vec2(230.0, 38.0))).clicked() {
-                        command = Some(what);
+            let compact = ui.available_height() < 505.0;
+            let space = if compact { 6.0 } else { ui.available_height() * 0.14 };
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(space);
+                    if !compact {
+                        ui.label(
+                            RichText::new(icon::DOCUMENT)
+                                .font(theme::icon_font(44.0))
+                                .color(ui.visuals().hyperlink_color),
+                        );
+                        ui.add_space(6.0);
                     }
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new("или перетащите PDF в это окно").small().color(theme::weak(ui)));
-                ui.add_space(24.0);
-                let recent = self.settings.recent.clone();
-                if recent.is_empty() {
-                    return;
-                }
-                ui.label(RichText::new("Недавние файлы").font(theme::semibold(13.5)));
-                ui.add_space(4.0);
-                for path in recent.iter().take(8) {
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let button = egui::Button::new(name).frame(false).min_size(vec2(360.0, 26.0)).truncate();
-                    if ui.add(button).on_hover_text(path.display().to_string()).clicked() {
-                        self.open(path);
+                    ui.label(theme::heading("kokodoc"));
+                    ui.label(RichText::new("Просмотр и правка PDF и схем Visio").color(theme::weak(ui)));
+                    ui.add_space(if compact { 4.0 } else { 16.0 });
+                    for (symbol, text, what) in [
+                        (icon::OPEN, "Открыть файл", UiCommand::Open),
+                        (icon::JOIN, "Соединить файлы в один", UiCommand::Join),
+                    ] {
+                        let text = theme::icon_text(ui, symbol, text);
+                        if ui.add(egui::Button::new(text).min_size(vec2(230.0, 38.0))).clicked() {
+                            command = Some(what);
+                        }
                     }
-                }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("или перетащите PDF или VSDX в это окно").small().color(theme::weak(ui)));
+                    ui.add_space(if compact { 6.0 } else { 24.0 });
+                    let recent = self.settings.recent.clone();
+                    if recent.is_empty() {
+                        return;
+                    }
+                    ui.label(RichText::new("Недавние файлы").font(theme::semibold(13.5)));
+                    ui.add_space(4.0);
+                    for path in recent.iter().take(8) {
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let button = egui::Button::new(name).frame(false).min_size(vec2(360.0, 26.0)).truncate();
+                        if ui.add(button).on_hover_text(path.display().to_string()).clicked() {
+                            self.open(path);
+                        }
+                    }
+                });
             });
         });
         if let Some(command) = command {
@@ -1144,12 +1311,12 @@ impl App {
             });
         });
         if close {
-            self.close_tab(self.active);
+            self.close_tab(self.window.active);
         }
     }
 
     fn password(&mut self, ui: &mut Ui, file: &Path, wrong: bool) {
-        let tab = &mut self.tabs[self.active];
+        let tab = self.window.tabs[self.window.active].document.as_deref_mut().unwrap();
         egui::CentralPanel::default().frame(Frame::new().inner_margin(8)).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.28);
@@ -1178,15 +1345,15 @@ impl App {
 
     fn show_toasts(&mut self, ctx: &Context) {
         let now = now(ctx);
-        self.toasts.retain(|t| t.until > now);
-        if self.toasts.is_empty() {
+        self.window.toasts.retain(|t| t.until > now);
+        if self.window.toasts.is_empty() {
             return;
         }
         egui::Area::new(egui::Id::unique("toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -20.0))
             .interactable(false)
             .show(ctx, |ui| {
-                for toast in &self.toasts {
+                for toast in &self.window.toasts {
                     Frame::popup(ui.style()).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
                         ui.set_max_width(420.0);
                         let text = RichText::new(&toast.text);
@@ -1203,14 +1370,17 @@ impl App {
             return;
         }
         let at = files::drag_position(ctx);
-        let over_pages = at.is_some_and(|at| self.pages_area.contains(at));
+        let over_pages = at.is_some_and(|at| self.window.pages_area.contains(at));
         let pictures =
             ctx.input(|i| i.raw.hovered_files.iter().all(|f| f.path.as_deref().is_some_and(files::is_picture)));
         let on_page = pictures && at.is_some_and(|at| self.page_under_files(at).is_some());
         // The place among the pages is marked by the side panel itself.
         let (area, text) = if over_pages {
             let area = ctx.content_rect();
-            (Rect::from_min_max(egui::pos2(self.pages_area.right(), area.top()), area.max), "Отпустите, чтобы вставить")
+            (
+                Rect::from_min_max(egui::pos2(self.window.pages_area.right(), area.top()), area.max),
+                "Отпустите, чтобы вставить",
+            )
         } else if on_page {
             (ctx.content_rect(), "Отпустите, чтобы добавить картинку на страницу")
         } else {
@@ -1226,7 +1396,7 @@ impl App {
 }
 
 /// Rarely needed commands.
-fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
+fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>, diagram: bool) {
     let free = status.busy.is_none();
     let button = egui::Button::new(RichText::new(icon::MORE).font(theme::icon_font(16.0))).min_size(vec2(32.0, 32.0));
     let (response, _) =
@@ -1240,6 +1410,11 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
             };
             item(ui, icon::SAVE_AS, "Сохранить как…", "Ctrl+Shift+S", UiCommand::SaveAs);
             item(ui, icon::PRINT, "Печать…", "Ctrl+P", UiCommand::Print);
+            if diagram {
+                item(ui, icon::EDIT, "Править схему", "Ctrl+E", UiCommand::Edit);
+                item(ui, icon::PICTURE, "Добавить картинку…", "", UiCommand::AddPicture);
+                return;
+            }
             item(ui, icon::EXTRACT, "Сохранить страницы в новый файл…", "", UiCommand::ExtractPages);
             ui.separator();
             item(ui, icon::PAGE, "Вставить пустую страницу", "", UiCommand::InsertBlank);
@@ -1251,44 +1426,6 @@ fn more_menu(ui: &mut Ui, status: &Status, commands: &mut Vec<UiCommand>) {
         });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Другие действия"));
     response.on_hover_text("Другие действия");
-}
-
-impl eframe::App for App {
-    /// What the window is filled with before anything is drawn. The panels have no background of their own:
-    /// without a graphics card it is expensive to paint the same place twice.
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
-    }
-
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        self.dialogs.set_owner(frame);
-        let drawn = guarded(|| {
-            App::ui(self, ui);
-            Ok(())
-        });
-        match drawn {
-            Ok(()) => self.failed_frames = 0,
-            Err(e) if self.failed_frames < MAX_FAILED_FRAMES => {
-                self.failed_frames += 1;
-                self.toast(ui.ctx(), messages::explain(&e.message), true);
-                ui.ctx().request_repaint();
-            }
-            Err(_) => crash::give_up(),
-        }
-        let (size, maximized) = ui.input(|i| {
-            let v = i.viewport();
-            (v.inner_rect.map(|r| r.size()), v.maximized.unwrap_or(false))
-        });
-        self.settings.maximized = maximized;
-        if let Some(size) = size.filter(|_| !maximized) {
-            self.settings.window = Some((size.x, size.y));
-        }
-    }
-
-    fn on_exit(&mut self) {
-        self.settings.save();
-        self.renderer.shutdown();
-    }
 }
 
 pub fn now(ctx: &Context) -> f64 {
@@ -1335,7 +1472,12 @@ impl Tab {
         if show_buttons && theme::icon_button(ui, icon::ZOOM_OUT, "Мельче (Ctrl+−)", true, false).clicked() {
             self.view.zoom_step(false);
         }
-        let percent = format!("{:.0} %", self.view.percent());
+        let value = self.view.percent();
+        let percent = if self.diagram.is_some() && value < 10. {
+            format!("{value:.1} %").replace('.', ",")
+        } else {
+            format!("{value:.0} %")
+        };
         egui::containers::menu::MenuButton::new(percent).ui(ui, |ui| {
             ui.set_min_width(150.0);
             if ui.button("По ширине окна").clicked() {

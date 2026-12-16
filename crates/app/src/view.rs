@@ -53,6 +53,7 @@ pub struct PageView {
     pub mode: ZoomMode,
     /// Screen units per point.
     zoom: f32,
+    min_zoom: f32,
     x: Axis,
     y: Axis,
     pages: Arc<PageTable>,
@@ -77,6 +78,7 @@ impl Default for PageView {
         Self {
             mode: ZoomMode::Initial,
             zoom: FULL_SIZE,
+            min_zoom: MIN_ZOOM,
             x: Axis::default(),
             y: Axis::default(),
             pages: Arc::default(),
@@ -105,6 +107,9 @@ pub fn quad_shape(page: Rect, zoom: f32, quad: &Quad, color: Color32) -> Shape {
 }
 
 impl PageView {
+    pub fn for_document(diagram: bool) -> Self {
+        Self { min_zoom: if diagram { 0.0001 } else { MIN_ZOOM }, ..Self::default() }
+    }
     pub fn set_mode(&mut self, mode: ZoomMode) {
         self.mode = mode;
         self.apply_zoom_mode();
@@ -148,6 +153,10 @@ impl PageView {
             400.0, 500.0, 600.0, 800.0, 1200.0, 1600.0, 2400.0, 3200.0, 4800.0, 6400.0,
         ];
         let now = self.percent();
+        if self.min_zoom < MIN_ZOOM && ((!closer && now <= 5.01) || (closer && now < 3.)) {
+            self.set_percent(if closer { now * 1.6 } else { now / 1.6 });
+            return;
+        }
         let next = if closer {
             STEPS.iter().find(|&&s| s > now * 1.01)
         } else {
@@ -244,7 +253,7 @@ impl PageView {
     }
 
     fn zoom_at(&mut self, zoom: f32, anchor: Pos2) {
-        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let zoom = zoom.clamp(self.min_zoom, MAX_ZOOM);
         if zoom == self.zoom || self.column.is_empty() {
             self.zoom = zoom;
             return;
@@ -337,7 +346,7 @@ impl PageView {
 
     /// Draws the view and handles input. Returns the pictures that are missing, most important first.
     #[allow(clippy::too_many_arguments)]
-    pub fn show(
+    pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
         session: &Session,
@@ -346,6 +355,7 @@ impl PageView {
         cache: &mut TileCache,
         highlights: &dyn Fn(usize, PageKey) -> Vec<(Quad, Color32)>,
         mut edit: Option<&mut EditMode>,
+        mut diagram: Option<&mut crate::diagram::DiagramEdit>,
         actions: &mut Vec<ViewAction>,
     ) -> Vec<TileId> {
         let area = ui.available_rect_before_wrap();
@@ -372,6 +382,10 @@ impl PageView {
         if let Some(edit) = &mut edit {
             self.selection = None;
             edit.keyboard(ui, session);
+        }
+        if let Some(d) = &mut diagram {
+            self.selection = None;
+            d.keyboard(ui, session, status);
         }
         self.keyboard(ui);
         self.wheel(ui, &response);
@@ -407,7 +421,11 @@ impl PageView {
         if let Some(edit) = &mut edit {
             edit.follow_pointer(ui, &response, self, session, status);
         }
-        let lifts = edit.as_ref().map(|edit| edit.lifts()).unwrap_or_default();
+        let mut lifts = edit.as_ref().map(|edit| edit.lifts()).unwrap_or_default();
+        if let Some(d) = &mut diagram {
+            d.pointer(ui, &response, self, session, status);
+            lifts.extend(d.lift(status));
+        }
 
         let mut wanted = Vec::new();
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -433,31 +451,35 @@ impl PageView {
         }
         self.decorate(&painter, session, visible.clone(), highlights);
         let mut editing = Editing::No;
-        match edit {
-            Some(edit) => {
-                edit.show(ui, &painter, &response, self, session, status);
-                editing = edit.under();
-            }
-            None => {
-                let page = |page: usize| {
-                    let entry = &self.pages.entries[page];
-                    ShownPage { id: entry.id, key: entry.key, rect: self.page_rect(page) }
-                };
-                let pages: Vec<ShownPage> = visible.clone().map(page).collect();
-                let outcome = self.fields.show(ui, &painter, &response, &pages, self.zoom, session);
-                if let Some((page, area)) = outcome.reveal
-                    && let Some(page) = self.pages.index_of_id(page)
-                {
-                    self.reveal(page, &area);
+        if let Some(d) = diagram {
+            d.show(ui, &response, &painter, self, session, status, cache, actions);
+        } else {
+            match edit {
+                Some(edit) => {
+                    edit.show(ui, &painter, &response, self, session, status);
+                    editing = edit.under();
                 }
-                if !outcome.pointer_taken {
-                    self.pointer(ui, &response, session, actions);
+                None => {
+                    let page = |page: usize| {
+                        let entry = &self.pages.entries[page];
+                        ShownPage { id: entry.id, key: entry.key, rect: self.page_rect(page) }
+                    };
+                    let pages: Vec<ShownPage> = visible.clone().map(page).collect();
+                    let outcome = self.fields.show(ui, &painter, &response, &pages, self.zoom, session, cache.paper);
+                    if let Some((page, area)) = outcome.reveal
+                        && let Some(page) = self.pages.index_of_id(page)
+                    {
+                        self.reveal(page, &area);
+                    }
+                    if !outcome.pointer_taken {
+                        self.pointer(ui, &response, session, actions);
+                    }
                 }
             }
-        }
 
-        if status.busy.is_none() {
-            self.menu(&response, session, editing, actions);
+            if status.busy.is_none() {
+                self.menu(&response, session, editing, actions);
+            }
         }
 
         let label = self.y.is_dragged().then(|| format!("{} / {}", self.current_page() + 1, self.column.len()));
@@ -485,7 +507,7 @@ impl PageView {
     /// The menu of the right button.
     fn menu(&mut self, response: &Response, session: &Session, editing: Editing, actions: &mut Vec<ViewAction>) {
         if response.secondary_clicked() {
-            self.under = Under { editing, ..Under::default() };
+            self.under = Under { editing, diagram: session.is_diagram(), ..Under::default() };
             let at = response.interact_pointer_pos().or(response.hover_pos());
             let on_page = at.and_then(|at| Some((at, self.locate(at)?)));
             if let Some((_, (page, p))) = on_page.filter(|(at, (page, _))| self.page_rect(*page).contains(*at)) {

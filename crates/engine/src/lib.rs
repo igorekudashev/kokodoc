@@ -3,6 +3,7 @@
 //! * [`session`] - an open document as the interface sees it: commands and status;
 //! * `actor`, [`edits`], `save`, `rescue` - the document thread: history, page operations, writing files,
 //!   damaged files;
+//! * [`vsdx`] - native Visio scenes, editing, reading and writing the document package;
 //! * `drafts` - changing what is on a page while the user watches;
 //! * [`objects`] - what can be edited on a page, for the interface;
 //! * [`images`] - picture files as contents of a document;
@@ -39,5 +40,6 @@ pub mod safety;
 mod save;
 pub mod search;
 pub mod session;
+pub mod vsdx;
 
 pub use kokodoc_mupdf as pdf;

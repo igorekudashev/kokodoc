@@ -1,6 +1,6 @@
 [package]
 name = "kokodoc"
-description = "Portable PDF editor for Windows"
+description = "Portable PDF and VSDX editor for Windows"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,19 @@ path = "src/main.rs"
 kokodoc-engine = { path = "../engine" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links"] }
 rfd = "0.18"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 winresource = "0.1"

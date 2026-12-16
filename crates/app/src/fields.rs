@@ -72,6 +72,7 @@ impl Fields {
     }
 
     /// Marks the fields on the visible pages, handles clicks and shows the field that is being filled in.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -80,6 +81,7 @@ impl Fields {
         pages: &[ShownPage],
         zoom: f32,
         session: &Session,
+        paper: Color32,
     ) -> Outcome {
         let mut outcome = Outcome::default();
         self.known.retain(|id, _| pages.iter().any(|p| p.id == *id));
@@ -89,7 +91,7 @@ impl Fields {
             }
         }
         // First the open field: a click on another one ends it.
-        self.show_open(ui, painter, pages, zoom, session, &mut outcome);
+        self.show_open(ui, painter, pages, zoom, session, &mut outcome, paper);
 
         let pointer = response.hover_pos().filter(|_| response.contains_pointer());
         let mut pressed = None;
@@ -129,6 +131,7 @@ impl Fields {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn show_open(
         &mut self,
         ui: &mut Ui,
@@ -137,6 +140,7 @@ impl Fields {
         zoom: f32,
         session: &Session,
         outcome: &mut Outcome,
+        paper: Color32,
     ) {
         let Some(open) = &mut self.open else { return };
         // A field that is scrolled out of sight stays open, but cannot be seen.
@@ -147,7 +151,7 @@ impl Fields {
             painter.rect_stroke(area, 1.0, Stroke::new(1.5, ACCENT), egui::StrokeKind::Outside);
             open.choose(ui, area, session)
         } else {
-            open.type_text(ui, painter.clip_rect(), area, zoom)
+            open.type_text(ui, painter.clip_rect(), area, zoom, paper)
         };
         open.is_new = false;
         let Some(end) = done else { return };
@@ -191,7 +195,7 @@ impl Open {
         egui::Id::unique("form-field")
     }
 
-    fn type_text(&mut self, ui: &mut Ui, clip: Rect, area: Rect, zoom: f32) -> Option<End> {
+    fn type_text(&mut self, ui: &mut Ui, clip: Rect, area: Rect, zoom: f32, paper: Color32) -> Option<End> {
         let FieldKind::Text { multiline, password, limit } = self.field.kind else { return Some(End::Cancelled) };
         let height = self.field.rect.height();
         // The same rules as for the text on the page.
@@ -203,7 +207,7 @@ impl Open {
             .id(Self::id())
             .font(FontId::proportional(size))
             .text_color(Color32::BLACK)
-            .background_color(Color32::WHITE)
+            .background_color(paper)
             .password(password)
             .char_limit(limit.unwrap_or(usize::MAX))
             .margin(egui::Margin::symmetric((2.0 * zoom) as i8, 0))
